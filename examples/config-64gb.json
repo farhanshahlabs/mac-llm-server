@@ -1,0 +1,17 @@
+{
+  "_about": "Tested on a MacBook Pro M5 Pro, 64 GB: Qwen3.8-27B 8-bit with its MTP drafter (tools/make_mtp_drafter.py) plus an always-loaded 0.5B companion (this Mac only; for a shared server add api_keys and set listen_host to 0.0.0.0, see config-team-server.json). Copy to config.json or: ./install.sh --profile 64gb",
+  "default_model": "mlx-community/Qwen3.8-27B-8bit",
+  "listen_host": "127.0.0.1",
+  "model_aliases": {
+    "qwen3.8-27b": "mlx-community/Qwen3.8-27B-8bit",
+    "qwen3.8-27b-4bit": "mlx-community/Qwen3.8-27B-4bit"
+  },
+  "draft_models": {
+    "mlx-community/Qwen3.8-27B-8bit": "~/Library/Application Support/LocalLLMServer/drafters/Qwen3.8-27B-MTP"
+  },
+  "companion_models": ["mlx-community/Qwen2.5-0.5B-Instruct-4bit"],
+  "presets": {
+    "coder": {"description": "Low temperature, no thinking", "temperature": 0.2, "thinking": false},
+    "quick": {"model": "mlx-community/Qwen2.5-0.5B-Instruct-4bit", "description": "Tiny always-loaded model: instant short answers"}
+  }
+}

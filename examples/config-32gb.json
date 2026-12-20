@@ -1,0 +1,14 @@
+{
+  "_about": "Tested on a MacBook Pro M1 Pro, 32 GB, with Qwen3.8-27B 4-bit (this Mac only; for a shared server add api_keys and set listen_host to 0.0.0.0, see config-team-server.json). Copy to config.json or: ./install.sh --profile 32gb",
+  "default_model": "mlx-community/Qwen3.8-27B-4bit",
+  "listen_host": "127.0.0.1",
+  "model_aliases": {
+    "qwen3.8-27b": "mlx-community/Qwen3.8-27B-4bit",
+    "qwen3-30b-a3b": "mlx-community/Qwen3-30B-A3B-Instruct-2507-4bit"
+  },
+  "return_to_default_seconds": 600,
+  "presets": {
+    "coder": {"description": "Low temperature, no thinking", "temperature": 0.2, "thinking": false},
+    "fast": {"model": "mlx-community/Qwen3-30B-A3B-Instruct-2507-4bit", "description": "MoE with 3B active: quicker replies"}
+  }
+}

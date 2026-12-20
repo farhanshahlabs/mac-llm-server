@@ -1,0 +1,11 @@
+{
+  "_about": "Starter config for a 16 GB Apple Silicon Mac (untested estimate). Copy to config.json or: ./install.sh --profile 16gb",
+  "default_model": "mlx-community/Qwen3-8B-4bit",
+  "listen_host": "127.0.0.1",
+  "model_aliases": {"qwen": "mlx-community/Qwen3-8B-4bit", "small": "mlx-community/Qwen3-4B-Instruct-2507-4bit"},
+  "max_concurrent": 1,
+  "kv_bits": 8,
+  "presets": {
+    "coder": {"description": "Low temperature, no thinking", "temperature": 0.2, "thinking": false}
+  }
+}

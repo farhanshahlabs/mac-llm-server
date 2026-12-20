@@ -1,0 +1,8 @@
+config.json
+config.json.bak
+adaptive.json
+usage.db
+__pycache__/
+*.pyc
+.DS_Store
+.claude/

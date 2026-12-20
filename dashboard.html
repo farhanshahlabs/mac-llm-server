@@ -1,0 +1,1286 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Local LLM Server</title>
+<style>
+  /* Tokens: light by default, dark via OS setting or the theme toggle (data-theme wins both ways). */
+  :root {
+    color-scheme: light;
+    --page: #f9f9f7; --surface: #fcfcfb; --ink: #0b0b0b; --ink2: #52514e; --muted: #898781;
+    --grid: #e1e0d9; --axis: #c3c2b7; --border: rgba(11,11,11,.10); --wash: rgba(11,11,11,.04);
+    --s1: #2a78d6; --s2: #eb6834; --s3: #1baf7a;
+    --good: #0ca30c; --good-text: #006300; --warn: #fab219; --warn-text: #8a5a00; --crit: #d03b3b;
+    --track: #cde2fb;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root:where(:not([data-theme="light"])) {
+      color-scheme: dark;
+      --page: #0d0d0d; --surface: #1a1a19; --ink: #ffffff; --ink2: #c3c2b7; --muted: #898781;
+      --grid: #2c2c2a; --axis: #383835; --border: rgba(255,255,255,.10); --wash: rgba(255,255,255,.05);
+      --s1: #3987e5; --s2: #d95926; --s3: #199e70;
+      --good-text: #0ca30c; --warn-text: #fab219; --track: #184f95;
+    }
+  }
+  :root[data-theme="dark"] {
+    color-scheme: dark;
+    --page: #0d0d0d; --surface: #1a1a19; --ink: #ffffff; --ink2: #c3c2b7; --muted: #898781;
+    --grid: #2c2c2a; --axis: #383835; --border: rgba(255,255,255,.10); --wash: rgba(255,255,255,.05);
+    --s1: #3987e5; --s2: #d95926; --s3: #199e70;
+    --good-text: #0ca30c; --warn-text: #fab219; --track: #184f95;
+  }
+
+  * { box-sizing: border-box; }
+  body { margin: 0; background: var(--page); color: var(--ink); font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  .wrap { max-width: 1280px; margin: 0 auto; padding: 20px 16px 48px; }
+  button { font: inherit; color: var(--ink); background: var(--surface); border: 1px solid var(--border); border-radius: 8px; padding: 6px 12px; cursor: pointer; }
+  button:hover { background: var(--wash); }
+  button:focus-visible, summary:focus-visible, input:focus-visible { outline: 2px solid var(--s1); outline-offset: 2px; }
+  button.danger:hover { border-color: var(--crit); }
+  button:disabled { opacity: .5; cursor: default; }
+  .muted { color: var(--muted); } .ink2 { color: var(--ink2); }
+  .num { font-variant-numeric: tabular-nums; }
+
+  /* top bar */
+  .top { display: flex; flex-wrap: wrap; align-items: center; gap: 12px 16px; margin-bottom: 16px; }
+  .top h1 { font-size: 18px; font-weight: 600; margin: 0; letter-spacing: -.01em; }
+  .top .spacer { flex: 1; }
+  .seg { display: inline-flex; background: var(--wash); border-radius: 8px; padding: 2px; }
+  .seg button { border: 0; background: transparent; padding: 4px 12px; border-radius: 6px; color: var(--ink2); }
+  .seg button[aria-pressed="true"], .seg button[role="tab"][aria-selected="true"] { background: var(--surface); color: var(--ink); box-shadow: 0 0 0 1px var(--border); font-weight: 600; }
+  .updated { font-size: 12px; color: var(--muted); }
+
+  .card { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 16px; min-width: 0; }
+  .card h2 { font-size: 13px; font-weight: 600; margin: 0 0 2px; }
+  .card .sub { font-size: 12px; color: var(--muted); margin: 0 0 10px; }
+  .banner { border-radius: 10px; padding: 10px 14px; margin-bottom: 14px; border: 1px solid var(--crit); color: var(--ink); background: var(--surface); display: none; }
+  .banner.show { display: block; }
+
+  /* status strip */
+  .status { display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr); gap: 16px; margin-bottom: 16px; }
+  .state-row { display: flex; align-items: center; flex-wrap: wrap; gap: 10px 14px; }
+  .pill { display: inline-flex; align-items: center; gap: 8px; padding: 4px 12px 4px 8px; border-radius: 999px; font-weight: 600; background: var(--wash); }
+  .ico { width: 18px; height: 18px; border-radius: 50%; display: inline-grid; place-items: center; color: #fff; font-size: 11px; line-height: 1; flex: none; }
+  .ico.good { background: var(--good); } .ico.warn { background: var(--warn); color: #1a1a19; } .ico.crit { background: var(--crit); } .ico.idle { background: var(--muted); }
+  .model { font-weight: 600; font-size: 15px; overflow-wrap: anywhere; }
+  .facts { display: flex; flex-wrap: wrap; gap: 6px 22px; margin: 12px 0; }
+  .fact .k { font-size: 12px; color: var(--muted); } .fact .v { font-size: 16px; font-weight: 600; }
+  .actions { display: flex; gap: 8px; flex-wrap: wrap; }
+  .lastev { font-size: 12px; color: var(--ink2); margin-top: 10px; overflow-wrap: anywhere; }
+
+  /* meters */
+  .meter { margin: 10px 0 14px; }
+  .meter .row { display: flex; justify-content: space-between; gap: 8px; font-size: 13px; margin-bottom: 5px; }
+  .meter .row b { font-weight: 600; }
+  .track { height: 10px; border-radius: 5px; background: var(--track); overflow: hidden; }
+  .fill { height: 100%; border-radius: 5px; background: var(--s1); transition: width .4s; }
+  .fill.warn { background: var(--warn); } .fill.crit { background: var(--crit); }
+  .note { font-size: 12px; color: var(--ink2); }
+
+  /* stat tiles */
+  .tiles { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; margin-bottom: 16px; }
+  .tile { background: var(--surface); border: 1px solid var(--border); border-radius: 12px; padding: 14px 16px; min-width: 0; }
+  .tile .label { font-size: 12px; color: var(--ink2); }
+  .tile .value { font-size: 26px; font-weight: 600; letter-spacing: -.02em; margin: 2px 0; }
+  .tile .value small { font-size: 13px; font-weight: 500; color: var(--ink2); margin-left: 3px; letter-spacing: 0; }
+  .tile .sub { font-size: 12px; color: var(--muted); }
+  .delta { font-size: 12px; font-weight: 600; white-space: nowrap; }
+  .delta.good { color: var(--good-text); } .delta.bad { color: var(--crit); } .delta.flat { color: var(--muted); }
+
+  /* charts */
+  .grid { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); gap: 16px; margin-bottom: 16px; }
+  .c6 { grid-column: span 6; } .c12 { grid-column: span 12; } .c4 { grid-column: span 4; } .c8 { grid-column: span 8; }
+  .chartbox { position: relative; height: 230px; transition: opacity .2s; }
+  .chartbox.loading { opacity: .5; }
+  .legend { display: flex; flex-wrap: wrap; gap: 4px 14px; margin: 0 0 8px; min-height: 22px; }
+  .legend button { border: 0; background: transparent; padding: 2px 4px; display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--ink2); border-radius: 6px; }
+  .legend button[aria-pressed="false"] { opacity: .4; }
+  .key-line { width: 14px; height: 2px; border-radius: 1px; } .key-box { width: 10px; height: 10px; border-radius: 2px; }
+  details.tbl { margin-top: 8px; font-size: 12px; }
+  details.tbl summary { cursor: pointer; color: var(--muted); width: max-content; }
+  details.tbl .scroll { max-height: 220px; overflow: auto; margin-top: 6px; }
+
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th, td { text-align: left; padding: 7px 8px; border-bottom: 1px solid var(--grid); white-space: nowrap; }
+  th { color: var(--muted); font-weight: 500; font-size: 12px; position: sticky; top: 0; background: var(--surface); }
+  td.r, th.r { text-align: right; font-variant-numeric: tabular-nums; }
+  td.wrap-ok { white-space: normal; overflow-wrap: anywhere; }
+  td.trunc { max-width: 170px; overflow: hidden; text-overflow: ellipsis; }
+  .tscroll { overflow-x: auto; }
+  .badge { display: inline-flex; align-items: center; gap: 5px; font-size: 12px; }
+  .badge .ico { width: 15px; height: 15px; font-size: 9px; }
+  .tag { font-size: 11px; color: var(--ink2); border: 1px solid var(--border); border-radius: 4px; padding: 0 5px; margin-left: 4px; }
+
+  .events { list-style: none; margin: 0; padding: 0; max-height: 360px; overflow: auto; }
+  .events li { display: grid; grid-template-columns: 22px minmax(0, 1fr) auto; gap: 8px; padding: 7px 0; border-bottom: 1px solid var(--grid); align-items: start; }
+  .events .g { width: 18px; height: 18px; border-radius: 50%; display: grid; place-items: center; font-size: 10px; color: #fff; }
+  .events .t { font-size: 12px; color: var(--muted); white-space: nowrap; }
+  .events .x { overflow-wrap: anywhere; }
+  .empty { color: var(--muted); padding: 18px 0; text-align: center; }
+
+  .bars .row { display: grid; grid-template-columns: minmax(0, 1.2fr) minmax(0, 2fr) auto; gap: 10px; align-items: center; padding: 5px 0; font-size: 13px; }
+  .bars .nm { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .bars .bar { height: 10px; border-radius: 0 4px 4px 0; background: var(--s1); }
+
+  details.models > summary { cursor: pointer; font-weight: 600; font-size: 13px; }
+  .addform { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 12px; }
+  .addform input { background: var(--page); color: var(--ink); border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; font: inherit; }
+  .msg { font-size: 12px; color: var(--crit); min-height: 16px; margin-top: 6px; }
+
+  a.btn { text-decoration: none; color: #fff; background: var(--s1); border-radius: 8px; padding: 6px 14px; font-weight: 600; }
+  a.btn:hover { filter: brightness(1.08); }
+  .mtable td { vertical-align: middle; }
+  .mtable .acts { display: flex; gap: 6px; flex-wrap: wrap; justify-content: flex-end; }
+  .mtable .acts button { padding: 3px 9px; font-size: 12px; }
+  .mtable tr.off td:not(:last-child) { opacity: .5; }
+  .prog { height: 6px; border-radius: 3px; background: var(--track); overflow: hidden; width: 120px; margin-top: 4px; }
+  .prog > div { height: 100%; background: var(--s1); }
+  .okmsg { color: var(--good-text); }
+  .speeds { font-size: 12px; color: var(--muted); margin: -2px 0 6px; padding-left: 2px; }
+
+  /* form controls shared by the finder, connect and settings sections */
+  select:focus-visible, textarea:focus-visible, a:focus-visible { outline: 2px solid var(--s1); outline-offset: 2px; }
+  .inp { background: var(--page); color: var(--ink); border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; font: inherit; min-width: 0; max-width: 100%; }
+  textarea.inp { font: 12px/1.45 ui-monospace, SFMono-Regular, Menlo, monospace; width: 100%; resize: vertical; min-height: 64px; }
+  .inp[aria-invalid="true"] { border-color: var(--crit); }
+  .inp:disabled { opacity: .6; }
+  .fld { display: flex; flex-direction: column; gap: 3px; font-size: 12px; color: var(--ink2); min-width: 0; }
+  .fld.grow { flex: 1 1 200px; }
+  .ctlrow { display: flex; flex-wrap: wrap; gap: 10px 12px; align-items: flex-end; }
+  button.toggle[aria-pressed="true"] { background: var(--s1); border-color: var(--s1); color: #fff; }
+  button.small { padding: 2px 8px; font-size: 12px; }
+  .errmsg { color: var(--crit); }
+  .tag.warn { border-color: var(--warn); color: var(--warn-text); }
+  .tag.first { margin-left: 0; }
+  .banner.keyask { border-color: var(--warn); }
+  .keyrow { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 10px; }
+  summary.h2 { cursor: pointer; font-size: 13px; font-weight: 600; width: max-content; max-width: 100%; }
+  h3.sh { font-size: 13px; font-weight: 600; margin: 18px 0 4px; }
+  details.sect { margin: 2px 0 14px; }
+  details.sect > summary { cursor: pointer; font-weight: 600; font-size: 13px; width: max-content; max-width: 100%; }
+  .hint { font-size: 12px; color: var(--ink2); background: var(--wash); border-radius: 8px; padding: 8px 10px; margin-top: 10px; }
+  .sr { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
+  .mono { font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+
+  /* recommended + Hugging Face finder */
+  .recs { display: grid; grid-template-columns: repeat(auto-fill, minmax(230px, 1fr)); gap: 10px; margin-top: 8px; }
+  .rec { border: 1px solid var(--border); border-radius: 10px; padding: 10px 12px; display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+  .rec .id { font-weight: 600; font-size: 13px; overflow-wrap: anywhere; color: var(--ink); }
+  .rec .use { font-size: 12px; color: var(--ink2); }
+  .rec .foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-top: auto; }
+  .hfres td.mname { min-width: 240px; }
+  .hfres { max-height: 440px; overflow: auto; margin-top: 10px; }
+  .hfres a, .rec a.id { color: var(--ink); text-decoration-color: var(--axis); text-underline-offset: 2px; }
+  .hfres a:hover, .rec a.id:hover { text-decoration-color: var(--s1); }
+  .hfbar { position: sticky; bottom: 0; z-index: 2; display: flex; flex-wrap: wrap; gap: 8px 14px; align-items: center; justify-content: space-between; padding: 10px 12px; margin-top: 8px; background: var(--surface); border: 1px solid var(--border); border-radius: 10px; box-shadow: 0 -4px 14px rgba(0,0,0,.06); }
+  .dllog { list-style: none; margin: 6px 0 0; padding: 0; font-size: 12px; overflow-wrap: anywhere; }
+  .dllog li { padding: 2px 0; }
+
+  /* connect */
+  .snipwrap { position: relative; margin-top: 8px; }
+  pre.snip { margin: 0; background: var(--page); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; padding-right: 76px; overflow-x: auto; font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre; max-width: 100%; }
+  .snipwrap .copy { position: absolute; top: 8px; right: 8px; padding: 3px 10px; font-size: 12px; }
+  .seg.tabs { flex-wrap: wrap; max-width: 100%; margin-top: 12px; }
+
+  /* settings */
+  .rbanner { border: 1px solid var(--warn); border-radius: 10px; padding: 10px 14px; display: flex; gap: 8px 12px; align-items: center; flex-wrap: wrap; margin: 10px 0; }
+  .setbar { display: flex; flex-wrap: wrap; gap: 8px 12px; align-items: center; margin-top: 10px; }
+  .setbar label.chk { display: inline-flex; gap: 6px; align-items: center; font-size: 13px; }
+  .sgroup { border: 0; border-top: 1px solid var(--grid); margin: 16px 0 0; padding: 10px 0 0; min-width: 0; }
+  .sgroup legend { font-weight: 600; font-size: 13px; padding: 0 8px 0 0; }
+  .srow { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 340px); gap: 6px 16px; padding: 9px 6px; border-bottom: 1px solid var(--grid); align-items: start; border-radius: 6px; }
+  .srow:last-child { border-bottom: 0; }
+  .srow.dirty { background: var(--wash); }
+  .srow .key { font: 600 13px ui-monospace, SFMono-Regular, Menlo, monospace; overflow-wrap: anywhere; }
+  .srow .doc { font-size: 12px; color: var(--ink2); margin-top: 2px; }
+  .srow .ctl { display: flex; gap: 6px; align-items: flex-start; min-width: 0; flex-wrap: wrap; }
+  .srow .ctl .inp { flex: 1 1 140px; }
+  .srow .ctl input[type="checkbox"] { width: 18px; height: 18px; margin: 4px 0; }
+  .srow .serr { font-size: 12px; color: var(--crit); flex-basis: 100%; }
+  .srow .sinfo { font-size: 12px; color: var(--ink2); flex-basis: 100%; }
+  .srow.flash { box-shadow: 0 0 0 2px var(--s1); }
+  @media (max-width: 1000px) { .c6, .c4, .c8 { grid-column: span 12; } .status { grid-template-columns: 1fr; } }
+  @media (max-width: 760px) { .tiles { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  @media (max-width: 560px) { .tile .value { font-size: 22px; } .chartbox { height: 210px; } .srow { grid-template-columns: minmax(0, 1fr); } .addform input { min-width: 0 !important; } }
+  @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+</style>
+</head>
+<body>
+<div class="wrap">
+  <div class="top">
+    <h1>Local LLM Server <span id="hostName" class="muted" style="font-weight:400"></span></h1>
+    <span class="updated" id="updated" aria-live="polite">loading…</span>
+    <div class="spacer"></div>
+    <div class="seg" role="group" aria-label="Time range" id="rangeSeg">
+      <button data-range="1h" aria-pressed="false">1 hour</button>
+      <button data-range="24h" aria-pressed="true">24 hours</button>
+      <button data-range="7d" aria-pressed="false">7 days</button>
+      <button data-range="30d" aria-pressed="false">30 days</button>
+      <button data-range="all" aria-pressed="false">All time</button>
+    </div>
+    <span class="updated" id="rangeSince"></span>
+    <button id="themeBtn" title="Switch between automatic, light and dark theme" aria-label="Theme">Theme: auto</button>
+    <button id="settingsBtn" aria-controls="setBox">Settings</button>
+    <a class="btn" href="/chat">Open chat</a>
+  </div>
+
+  <div class="banner" id="banner" role="alert"></div>
+  <div class="banner keyask" id="keyAsk" role="region" aria-label="API key needed"></div>
+
+  <section class="status" aria-label="Current status">
+    <div class="card" id="stateCard"><h2>Status</h2><div class="empty">loading…</div></div>
+    <div class="card" id="capCard"><h2>Memory &amp; capacity</h2><div class="empty">loading…</div></div>
+  </section>
+
+  <section class="grid" aria-label="Connect an app">
+    <div class="card c12">
+      <details id="cxBox">
+        <summary class="h2">Connect an app</summary>
+        <p class="sub" style="margin-top:4px">Use this server from any app that speaks the OpenAI API: pick an address and a model, then copy a snippet.</p>
+        <div id="cxBody">
+          <div class="ctlrow">
+            <label class="fld grow"><span>Base URL</span><select id="cxBase" class="inp"></select></label>
+            <label class="fld grow"><span>Model</span><select id="cxModel" class="inp"></select></label>
+          </div>
+          <div class="note" id="cxKey" style="margin-top:8px"></div>
+          <div class="hint" id="cxLan" hidden></div>
+          <div class="seg tabs" role="tablist" aria-label="Snippet format" id="cxTabs"></div>
+          <div class="note" id="cxFile" style="margin-top:8px"></div>
+          <div class="snipwrap" role="tabpanel" id="cxPanel">
+            <pre class="snip" id="cxCode" tabindex="0"></pre>
+            <button class="copy" id="cxCopy" type="button">Copy</button>
+          </div>
+        </div>
+      </details>
+    </div>
+  </section>
+
+  <section class="tiles" id="tiles" aria-label="Key numbers"></section>
+
+  <div id="chartsError" class="banner"></div>
+  <section class="grid" id="charts">
+    <div class="card c6"><h2>Requests</h2><p class="sub">Per time bucket, by outcome</p><div class="legend" id="lg-req"></div><div class="chartbox"><canvas id="ch-req" role="img" aria-label="Requests over time"></canvas></div><details class="tbl" id="tb-req"><summary>Table</summary><div class="scroll"></div></details></div>
+    <div class="card c6"><h2>Tokens</h2><p class="sub">Prompt vs generated tokens of served requests</p><div class="legend" id="lg-tok"></div><div class="chartbox"><canvas id="ch-tok" role="img" aria-label="Tokens over time"></canvas></div><details class="tbl" id="tb-tok"><summary>Table</summary><div class="scroll"></div></details></div>
+    <div class="card c6"><h2>Latency</h2><p class="sub">Total time per request, including queue wait (table values in seconds or minutes as charted)</p><div class="legend" id="lg-lat"></div><div class="chartbox"><canvas id="ch-lat" role="img" aria-label="Latency percentiles over time"></canvas></div><details class="tbl" id="tb-lat"><summary>Table</summary><div class="scroll"></div></details></div>
+    <div class="card c6"><h2>Generation speed</h2><p class="sub">Tokens per second while generating (queue wait excluded; includes prompt processing)</p><div class="legend" id="lg-tps"></div><div class="chartbox"><canvas id="ch-tps" role="img" aria-label="Generation speed over time"></canvas></div><details class="tbl" id="tb-tps"><summary>Table</summary><div class="scroll"></div></details></div>
+    <div class="card c6"><h2>Memory</h2><p class="sub">Model process memory (incl. GPU) against the GPU limit, and the prompt cache<span class="retnote"></span></p><div class="legend" id="lg-mem"></div><div class="chartbox"><canvas id="ch-mem" role="img" aria-label="Memory over time"></canvas></div><details class="tbl" id="tb-mem"><summary>Table</summary><div class="scroll"></div></details></div>
+    <div class="card c6"><h2>Busy time</h2><p class="sub">Share of time the model was generating (tooltip shows the longest queue)<span class="retnote"></span></p><div class="legend" id="lg-load"></div><div class="chartbox"><canvas id="ch-load" role="img" aria-label="Busy time over time"></canvas></div><details class="tbl" id="tb-load"><summary>Table</summary><div class="scroll"></div></details></div>
+    <div class="card c6"><h2>Prompt sizes</h2><p class="sub">Requests by prompt length (tokens)</p><div class="chartbox"><canvas id="ch-hist" role="img" aria-label="Prompt size distribution"></canvas></div><details class="tbl" id="tb-hist"><summary>Table</summary><div class="scroll"></div></details></div>
+    <div class="card c6"><h2>Busiest hours</h2><p class="sub">Requests by hour of day (local time)</p><div class="chartbox"><canvas id="ch-hour" role="img" aria-label="Requests by hour of day"></canvas></div><details class="tbl" id="tb-hour"><summary>Table</summary><div class="scroll"></div></details></div>
+  </section>
+
+  <section class="grid">
+    <div class="card c8"><h2>Recent requests</h2><p class="sub">Latest 40, newest first. Reading/writing speed and first-token time are measured for streamed replies; * = not streamed (overall speed)</p><div class="tscroll" id="recent"></div></div>
+    <div class="card c4"><h2>Incidents &amp; events</h2><p class="sub">Restarts, memory crashes, limit changes (last 30 days)</p><ul class="events" id="events"></ul></div>
+  </section>
+
+  <section class="grid">
+    <div class="card c12" id="modelsCard">
+      <h2>Models</h2>
+      <p class="sub" id="modelsSub">Models on this Mac. Requests that don't name a model go to the default. Disabled models are refused and hidden from /v1/models.</p>
+      <details class="sect" id="recBox">
+        <summary id="recSum">Recommended for this Mac</summary>
+        <div class="recs" id="recList"><div class="empty">loading…</div></div>
+      </details>
+      <div class="tscroll"><table class="mtable"><thead><tr><th>Model</th><th class="r">Size</th><th>Type</th><th>Status</th><th></th></tr></thead><tbody id="mBody"></tbody></table></div>
+
+      <h3 class="sh" id="hfHead">Find models on Hugging Face</h3>
+      <p class="sub">Search MLX models and see at a glance which ones fit this Mac. Results come from huggingface.co.</p>
+      <div class="ctlrow" role="search" aria-labelledby="hfHead">
+        <label class="fld grow"><span>Search</span><input id="hfQ" type="search" class="inp" placeholder="e.g. qwen coder" autocomplete="off"></label>
+        <label class="fld"><span>Author</span><input id="hfAuthor" class="inp" list="hfAuthors" placeholder="any" autocomplete="off" style="width:170px"></label>
+        <datalist id="hfAuthors"><option value="mlx-community"></option><option value="lmstudio-community"></option></datalist>
+        <label class="fld"><span>Type</span><select id="hfKind" class="inp"><option value="any">Any</option><option value="text">Text only</option><option value="vision">Vision (images)</option></select></label>
+        <label class="fld"><span>Min GB</span><input id="hfMin" type="number" min="0" step="any" class="inp num" style="width:84px"></label>
+        <label class="fld"><span>Max GB</span><input id="hfMax" type="number" min="0" step="any" class="inp num" style="width:84px"></label>
+        <label class="fld"><span>Sort by</span><select id="hfSort" class="inp"><option value="downloads">Downloads</option><option value="trending">Trending</option><option value="likes">Likes</option><option value="recent">Recently updated</option></select></label>
+        <button id="hfFits" class="toggle" type="button" aria-pressed="false" title="Set Max GB to 85% of this Mac's GPU memory">Fits this Mac</button>
+        <button id="hfGo" type="button">Search</button>
+      </div>
+      <div class="note" id="hfStatus" aria-live="polite" style="margin-top:8px"></div>
+      <div class="tscroll hfres" id="hfRes"></div>
+      <p class="note" id="hfNote"></p>
+      <div class="hfbar" id="hfBar">
+        <span class="num" id="hfSelTxt" aria-live="polite"></span>
+        <button id="hfDl" type="button" disabled>Download selected</button>
+      </div>
+      <ul class="dllog" id="hfLog" aria-live="polite"></ul>
+
+      <h3 class="sh">Or download by exact name</h3>
+      <div class="addform" style="margin-top:6px">
+        <input id="dlName" placeholder="Hugging Face name, e.g. mlx-community/Qwen3.8-27B-4bit" style="flex:1;min-width:260px" aria-label="Hugging Face model name">
+        <button id="dlBtn">Download</button>
+      </div>
+      <div class="msg" id="mMsg" aria-live="polite"></div>
+      <p class="note">Downloads run in the background into the Hugging Face cache. Use MLX versions (usually <b>mlx-community/…</b>). Models too big for this Mac's GPU memory are refused before downloading.</p>
+    </div>
+  </section>
+
+  <section class="grid">
+    <div class="card c6"><h2>Usage by model</h2><p class="sub" id="modelSub">Tokens served in this range, with each model's speed</p><div class="bars" id="models"></div></div>
+    <div class="card c6"><h2>Usage by caller</h2><p class="sub">Which machines sent requests in this range</p><div class="bars" id="clients"></div></div>
+  </section>
+
+  <section class="grid">
+    <div class="card c12">
+      <details class="models" id="modelsBox">
+        <summary>Aliases &amp; remote machines</summary>
+        <p class="sub" style="margin-top:8px">Short names for local models, plus other machines' OpenAI-compatible servers you forward to</p>
+        <div class="tscroll"><table><thead><tr><th>Name</th><th>Kind</th><th>Location</th><th>Actual model id</th><th></th></tr></thead><tbody id="modelsBody"></tbody></table></div>
+        <div class="addform">
+          <input id="remName" placeholder="name (used as &quot;model&quot;)" aria-label="Remote model name">
+          <input id="remHost" placeholder="host or IP" style="width:140px" aria-label="Host">
+          <input id="remPort" placeholder="port" style="width:80px" aria-label="Port">
+          <input id="remModel" placeholder="model id on that machine (optional)" aria-label="Model id">
+          <button id="addRemote">Add remote model</button>
+        </div>
+        <div class="msg" id="remoteMsg"></div>
+      </details>
+    </div>
+  </section>
+
+  <section class="grid" aria-label="Settings">
+    <div class="card c12">
+      <details id="setBox">
+        <summary class="h2" id="setSum">Settings</summary>
+        <p class="sub" style="margin-top:4px" id="setPath">Server settings, saved to config.json. Most changes apply after a server restart.</p>
+        <div class="hint" id="setRO" hidden>Settings can only be changed from this Mac itself: open the dashboard at http://localhost on the server to edit them.</div>
+        <div class="rbanner" id="setRestart" role="status" hidden>
+          <span>Saved changes are waiting for a server restart.</span>
+          <button id="setRestartBtn" type="button">Restart server to apply</button>
+          <span class="note" id="setRestartMsg" aria-live="polite"></span>
+        </div>
+        <div class="setbar">
+          <input id="setQ" type="search" class="inp" placeholder="Filter settings" aria-label="Filter settings by name or description" style="flex:1 1 200px">
+          <label class="chk"><input type="checkbox" id="setAdv"> <span id="setAdvLbl">Show advanced</span></label>
+          <button id="setDiscard" type="button" disabled>Discard changes</button>
+          <button id="setSave" type="button" disabled>Save</button>
+        </div>
+        <div class="msg" id="setMsg" aria-live="polite"></div>
+        <div id="setList"><div class="empty">loading…</div></div>
+      </details>
+    </div>
+  </section>
+</div>
+
+<script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
+<script>
+(function () {
+  'use strict';
+
+  // ---------------------------------------------------------------- helpers
+  const $ = (s, r) => (r || document).querySelector(s);
+  function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
+  const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+  function store(k, v) { try { if (v === undefined) return localStorage.getItem(k); localStorage.setItem(k, v); } catch (e) { return null; } }
+  function alpha(hex, a) { const n = parseInt(hex.slice(1), 16); return `rgba(${n >> 16},${(n >> 8) & 255},${n & 255},${a})`; }
+  const nf = new Intl.NumberFormat('en-US');
+  function compact(n) { if (n == null) return '–'; const a = Math.abs(n); if (a >= 1e9) return (n / 1e9).toFixed(1) + 'B'; if (a >= 1e6) return (n / 1e6).toFixed(a >= 1e7 ? 0 : 1) + 'M'; if (a >= 1e4) return (n / 1e3).toFixed(a >= 1e5 ? 0 : 1) + 'K'; return nf.format(Math.round(n)); }
+  function fmtMs(ms) { if (ms == null) return '–'; if (ms < 1000) return Math.round(ms) + ' ms'; const s = ms / 1000; if (s < 60) return s.toFixed(s < 10 ? 1 : 0) + ' s'; const m = s / 60; if (m < 60) return m.toFixed(m < 10 ? 1 : 0) + ' min'; return (m / 60).toFixed(1) + ' h'; }
+  function fmtDur(sec) { if (sec == null) return '–'; sec = Math.floor(sec); const d = Math.floor(sec / 86400), h = Math.floor(sec % 86400 / 3600), m = Math.floor(sec % 3600 / 60); if (d) return `${d}d ${h}h`; if (h) return `${h}h ${m}m`; if (m) return `${m}m`; return sec + 's'; }
+  function ago(ts) { const s = Date.now() / 1000 - ts; if (s < 60) return 'just now'; return fmtDur(s) + ' ago'; }
+  function fmtTime(ts, withDate) { const d = new Date(ts * 1000); const t = d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit', second: '2-digit' }); return withDate ? d.toLocaleDateString([], { day: 'numeric', month: 'short' }) + ' ' + t : t; }
+  const isToday = ts => new Date(ts * 1000).toDateString() === new Date().toDateString();
+  // Every request goes through getJSON: it adds the saved API key and, on a 401, asks for one and retries once.
+  async function getJSON(url, opts, retried) {
+    opts = opts || {};
+    const headers = Object.assign({}, opts.headers || {}); const key = store('apiKey'); if (key) headers.Authorization = 'Bearer ' + key;
+    const r = await fetch(url, Object.assign({}, opts, { headers })); let d = null; try { d = await r.json(); } catch (e) { }
+    if (r.status === 401 && !retried && await askKey(!!key)) return getJSON(url, opts, true);
+    return { ok: r.ok, status: r.status, data: d };
+  }
+  function errText(d) { if (!d) return ''; const e = d.error; return typeof e === 'string' ? e : e && e.message ? e.message : d.message || ''; }
+  const postJSON = (url, body) => getJSON(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body || {}) });
+  const sleep = ms => new Promise(res => setTimeout(res, ms));
+
+  // One shared prompt in the banner area, so parallel requests that all get a 401 ask only once.
+  let keyWait = null;
+  function askKey(rejected) {
+    if (keyWait) return keyWait;
+    const box = $('#keyAsk');
+    keyWait = new Promise(resolve => {
+      box.textContent = '';
+      const row = el('div', 'keyrow');
+      const lab = el('label', null, rejected ? 'That API key was not accepted. Enter a valid key for this server:' : 'This server needs an API key for this action. Enter it (saved in this browser only):');
+      lab.htmlFor = 'keyAskInput'; row.appendChild(lab);
+      const inp = el('input', 'inp'); inp.id = 'keyAskInput'; inp.type = 'password'; inp.autocomplete = 'off'; inp.style.flex = '1 1 180px'; row.appendChild(inp);
+      const ok = el('button', null, 'Save and retry'); ok.type = 'button'; const no = el('button', null, 'Cancel'); no.type = 'button';
+      row.appendChild(ok); row.appendChild(no); box.appendChild(row);
+      const done = v => { box.classList.remove('show'); box.textContent = ''; keyWait = null; resolve(v); };
+      ok.addEventListener('click', () => { const v = inp.value.trim(); if (!v) { inp.focus(); return; } store('apiKey', v); done(v); });
+      no.addEventListener('click', () => done(null));
+      inp.addEventListener('keydown', e => { if (e.key === 'Enter') ok.click(); else if (e.key === 'Escape') no.click(); });
+      box.classList.add('show'); inp.focus();
+    });
+    return keyWait;
+  }
+
+  // ---------------------------------------------------------------- state
+  const RANGES = ['1h', '24h', '7d', '30d', 'all'];
+  let RANGE = RANGES.indexOf(store('range')) >= 0 ? store('range') : '24h';
+  const rangeName = () => RANGE === 'all' ? 'all time' : RANGE;
+  let STATS = null, STATUS = null;
+  const charts = {};
+  const haveChart = typeof Chart !== 'undefined';
+
+  // ---------------------------------------------------------------- theme
+  const themeBtn = $('#themeBtn');
+  function applyTheme(mode) {
+    if (mode === 'light' || mode === 'dark') document.documentElement.dataset.theme = mode; else delete document.documentElement.dataset.theme;
+    themeBtn.textContent = 'Theme: ' + (mode === 'light' || mode === 'dark' ? mode : 'auto');
+  }
+  applyTheme(store('theme'));
+  themeBtn.addEventListener('click', () => {
+    const cur = store('theme'); const next = cur === 'light' ? 'dark' : cur === 'dark' ? 'auto' : 'light';
+    store('theme', next); applyTheme(next); rebuildCharts();
+  });
+  if (window.matchMedia) window.matchMedia('(prefers-color-scheme: dark)').addEventListener('change', rebuildCharts);
+
+  // ---------------------------------------------------------------- range control
+  function setRange(r) {
+    RANGE = r; store('range', r);
+    document.querySelectorAll('#rangeSeg button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.range === r)));
+    document.querySelectorAll('.chartbox').forEach(b => b.classList.add('loading'));
+    loadStats();
+  }
+  document.querySelectorAll('#rangeSeg button').forEach(b => b.addEventListener('click', () => setRange(b.dataset.range)));
+  document.querySelectorAll('#rangeSeg button').forEach(b => b.setAttribute('aria-pressed', String(b.dataset.range === RANGE)));
+
+  // ---------------------------------------------------------------- status strip + capacity
+  const ICONS = { ready: ['good', '✓', 'Ready'], starting: ['warn', '…', 'Starting'], stopped: ['crit', '!', 'Stopped'], unloaded: ['idle', '■', 'Unloaded'] };
+  function statusKey(s) { if (s.state === 'stopped' && !s.desired_model) return 'unloaded'; return s.state in ICONS ? s.state : 'stopped'; }
+
+  function renderState(s) {
+    const c = $('#stateCard'); c.textContent = '';
+    $('#hostName').textContent = s.name ? '· ' + s.name : '';
+    c.appendChild(el('h2', null, 'Status'));
+    const key = statusKey(s), [cls, glyph, label] = ICONS[key];
+    const row = el('div', 'state-row');
+    const pill = el('span', 'pill'); const ico = el('span', 'ico ' + cls, glyph); ico.setAttribute('aria-hidden', 'true');
+    pill.appendChild(ico); pill.appendChild(el('span', null, label)); row.appendChild(pill);
+    row.appendChild(el('span', 'model', s.current_model || s.desired_model || 'no model loaded'));
+    if (s.current_model && s.backend) {
+      const t = el('span', 'tag', s.speculative ? 'fast mode: MTP drafter + images (mlx-vlm)' : s.backend === 'vlm' ? 'with image support (mlx-vlm)' : 'text (mlx-lm)');
+      t.title = s.speculative ? 'Speculative decoding: the model\'s own MTP head drafts tokens that the model checks in one pass (about 2x faster writing, same quality). Text and images.'
+        : s.backend === 'vlm' ? 'Loaded on mlx_vlm.server for an image request; switches back to the text server after a few idle minutes.' : 'Image requests reload it on mlx_vlm.server automatically.';
+      row.appendChild(t);
+    }
+    c.appendChild(row);
+
+    const facts = el('div', 'facts');
+    const fact = (k, v) => { const f = el('div', 'fact'); f.appendChild(el('div', 'k', k)); f.appendChild(el('div', 'v num', v)); facts.appendChild(f); };
+    fact('Uptime', key === 'ready' && s.uptime_seconds != null ? fmtDur(s.uptime_seconds) : '–');
+    fact('Running', String(s.in_flight));
+    fact('Queued', String(s.queued));
+    fact('Auto-restarts', String(s.restarts));
+    if (STATS && STATS.availability_pct != null) fact('Availability (' + (RANGE === 'all' ? 'all time, last ' + ((STATS && STATS.sample_retention_days) || 35) + ' days' : RANGE) + ')', STATS.availability_pct.toFixed(STATS.availability_pct >= 99.95 ? 0 : 1) + '%');
+    c.appendChild(facts);
+
+    const acts = el('div', 'actions');
+    const restart = el('button', null, 'Restart model'); restart.disabled = key === 'starting' || key === 'unloaded';
+    restart.addEventListener('click', async () => { if (confirm('Restart the model? Requests in progress will be retried automatically.')) { await getJSON('/admin/restart', { method: 'POST' }); loadStatus(); } });
+    acts.appendChild(restart);
+    if (key === 'unloaded') {
+      const load = el('button', null, 'Load model'); load.addEventListener('click', async () => { load.disabled = true; load.textContent = 'Loading…'; await getJSON('/admin/load', { method: 'POST', body: '{}' }); loadStatus(); });
+      acts.appendChild(load);
+    } else {
+      const unload = el('button', 'danger', 'Unload model'); unload.addEventListener('click', async () => { if (confirm('Unload the model? It stays unloaded until a request or the daily check loads it again.')) { await getJSON('/admin/stop', { method: 'POST' }); loadStatus(); } });
+      acts.appendChild(unload);
+    }
+    c.appendChild(acts);
+    if (s.last_event) c.appendChild(el('div', 'lastev', 'Last event (' + ago(s.last_event.ts) + '): ' + s.last_event.text));
+  }
+
+  function meter(label, valueText, frac, note) {
+    const m = el('div', 'meter'); const row = el('div', 'row');
+    row.appendChild(el('span', null, label)); const b = el('b', 'num', valueText); row.appendChild(b); m.appendChild(row);
+    const tr = el('div', 'track'); tr.setAttribute('role', 'meter'); tr.setAttribute('aria-label', label); tr.setAttribute('aria-valuenow', String(Math.round(Math.max(0, Math.min(1, frac)) * 100))); tr.setAttribute('aria-valuemin', '0'); tr.setAttribute('aria-valuemax', '100');
+    const f = el('div', 'fill' + (frac >= .9 ? ' crit' : frac >= .75 ? ' warn' : '')); f.style.width = Math.max(0, Math.min(1, frac)) * 100 + '%'; tr.appendChild(f); m.appendChild(tr);
+    if (note) m.appendChild(el('div', 'note', note));
+    return m;
+  }
+
+  function renderCapacity(s) {
+    const c = $('#capCard'); c.textContent = '';
+    c.appendChild(el('h2', null, 'Memory & capacity'));
+    if (s.footprint_gib != null && s.gpu_limit_gib) {
+      const f = s.footprint_gib / s.gpu_limit_gib;
+      c.appendChild(meter('Model memory (incl. GPU)', `${s.footprint_gib.toFixed(1)} of ${s.gpu_limit_gib.toFixed(1)} GiB (${Math.round(f * 100)}%)`, f,
+        f >= .9 ? 'Close to the GPU limit: a long request could run out of memory.' : `Weights ${s.weights_gib != null ? s.weights_gib.toFixed(1) : '?'} GiB; the rest is context and cache.`));
+    } else c.appendChild(el('div', 'note', s.gpu_limit_gib ? 'Memory is sampled while the model is running.' : 'Memory limits appear once a model has been loaded.'));
+    if (s.prompt_cache_gib) {
+      const used = s.prompt_cache_used_gib || 0;
+      const ps = s.prompt_cache_stats;
+      c.appendChild(meter('Prompt cache', `${used.toFixed(1)} of ${s.prompt_cache_gib.toFixed(1)} GiB`, used / s.prompt_cache_gib,
+        ps ? `${compact(ps.reused_tokens || 0)} prompt tokens reused since the model loaded · ${compact(ps.hits || 0)} of ${compact((ps.hits || 0) + (ps.misses || 0))} cache lookups found a match${ps.hit_rate != null ? ' (' + Math.round(ps.hit_rate * 100) + '%)' : ''}. Lookups are counted per cached block, not per request.`
+           : 'Reused across conversation turns; the server evicts old entries at the limit.'));
+    }
+    if (s.max_context_tokens) {
+      const big = STATS && STATS.kpis.max_prompt_tokens;
+      c.appendChild(meter('Largest prompt (' + rangeName() + ') vs context limit', `${compact(big || 0)} of ${compact(s.max_context_tokens)} tokens`, (big || 0) / s.max_context_tokens,
+        'Longer prompts are rejected with a clear error instead of crashing the model.'));
+    }
+    if (s.safety != null && s.safety < 1) c.appendChild(el('div', 'note', `Limits are reduced to ${Math.round(s.safety * 100)}% after memory crashes; they recover gradually after stable days.`));
+  }
+
+  // ---------------------------------------------------------------- stat tiles
+  function delta(cur, prev, opts) {
+    const d = el('span', 'delta flat');  // no "previous period" exists for all time
+    if (RANGE === 'all' || cur == null || prev == null || prev === 0 || !isFinite(cur) || !isFinite(prev)) { d.textContent = ''; return d; }
+    const pct = opts.points ? cur - prev : (cur - prev) / prev * 100;
+    if (Math.abs(pct) < (opts.points ? .05 : .5)) { d.textContent = '≈ same'; return d; }
+    const up = pct > 0; const good = opts.upGood == null ? null : (up === opts.upGood);
+    d.className = 'delta ' + (good == null ? 'flat' : good ? 'good' : 'bad');
+    d.textContent = (up ? '▲ ' : '▼ ') + Math.abs(pct).toFixed(opts.points ? 1 : 0) + (opts.points ? ' pts' : '%');
+    d.title = 'compared with the previous ' + RANGE;
+    return d;
+  }
+  function tile(label, value, unit, sub, dl) {
+    const t = el('div', 'tile'); t.appendChild(el('div', 'label', label));
+    const v = el('div', 'value num', value); if (unit) v.appendChild(el('small', null, unit)); t.appendChild(v);
+    const row = el('div', 'sub'); row.appendChild(document.createTextNode(sub || '')); if (dl) { row.appendChild(document.createTextNode(sub ? '  ' : '')); row.appendChild(dl); } t.appendChild(row);
+    return t;
+  }
+  function renderTiles(st) {
+    const k = st.kpis, p = st.prev || {}, box = $('#tiles'); box.textContent = '';
+    const T = k.prompt_tokens + k.completion_tokens, PT = (p.prompt_tokens || 0) + (p.completion_tokens || 0);
+    box.appendChild(tile('Requests', compact(k.requests), '', `${compact(k.ok)} served`, delta(k.requests, p.requests, {})));
+    box.appendChild(tile('Success rate', k.success_rate == null ? '–' : k.success_rate.toFixed(k.success_rate === 100 ? 0 : 1), k.success_rate == null ? '' : '%',
+      `${k.errors} failed · ${k.rejected} rejected`, delta(k.success_rate, p.success_rate, { points: true, upGood: true })));
+    box.appendChild(tile('Tokens', compact(T), '', `${compact(k.prompt_tokens)} in · ${compact(k.completion_tokens)} out`, delta(T, PT, {})));
+    const w = k.decode_tps != null ? k.decode_tps : k.avg_tps;
+    box.appendChild(tile('Writing speed', w == null ? '–' : w.toFixed(1), w == null ? '' : 'tok/s',
+      k.decode_tps != null ? `after the first token · ${k.timed_requests} streamed` : 'overall (no streamed requests yet)', delta(w, p.decode_tps != null ? p.decode_tps : p.avg_tps, { upGood: true })));
+    box.appendChild(tile('Reading speed', k.prefill_tps == null ? '–' : compact(k.prefill_tps), k.prefill_tps == null ? '' : 'tok/s', 'prompt processing, cache hits excluded', delta(k.prefill_tps, p.prefill_tps, { upGood: true })));
+    box.appendChild(tile('First token (median)', fmtMs(k.p50_ttft_ms), '', 'p95 ' + fmtMs(k.p95_ttft_ms), delta(k.p50_ttft_ms, p.p50_ttft_ms, { upGood: false })));
+    box.appendChild(tile('Prompt cache reuse', k.cache_hit_pct == null ? '–' : k.cache_hit_pct.toFixed(0), k.cache_hit_pct == null ? '' : '%', 'of prompt tokens served from cache', null));
+    box.appendChild(tile('Latency (median)', fmtMs(k.p50_latency_ms), '', 'p95 ' + fmtMs(k.p95_latency_ms), delta(k.p50_latency_ms, p.p50_latency_ms, { upGood: false })));
+    box.appendChild(tile('Queue wait (p95)', fmtMs(k.p95_queue_ms), '', `median ${fmtMs(k.p50_queue_ms)}`, delta(k.p95_queue_ms, p.p95_queue_ms, { upGood: false })));
+    box.appendChild(tile('Auto-restarts', String(st.counts.restarts), '', `${st.counts.ooms} memory crash${st.counts.ooms === 1 ? '' : 'es'} · ${k.retries} request retr${k.retries === 1 ? 'y' : 'ies'}`, null));
+    box.appendChild(tile('Availability', st.availability_pct == null ? '–' : st.availability_pct.toFixed(st.availability_pct >= 99.95 ? 0 : 1), st.availability_pct == null ? '' : '%', RANGE === 'all' ? `model ready, last ${st.sample_retention_days || 35} days (health history kept)` : 'model ready, ' + RANGE, null));
+    box.appendChild(tile('Images', compact(k.images), '', `in ${compact(k.image_requests)} request${k.image_requests === 1 ? '' : 's'}`, null));
+  }
+
+  // ---------------------------------------------------------------- charts
+  function pal() { return { s1: css('--s1'), s2: css('--s2'), s3: css('--s3'), crit: css('--crit'), surface: css('--surface'), ink: css('--ink'), ink2: css('--ink2'), muted: css('--muted'), grid: css('--grid'), axis: css('--axis'), warn: css('--warn') }; }
+  const crosshair = {
+    id: 'crosshair',
+    afterDatasetsDraw(chart) {
+      if (chart.config.type !== 'line') return;
+      const a = chart.tooltip && chart.tooltip.getActiveElements && chart.tooltip.getActiveElements();
+      if (!a || !a.length) return;
+      const x = a[0].element.x, { top, bottom } = chart.chartArea, ctx = chart.ctx;
+      ctx.save(); ctx.strokeStyle = css('--axis'); ctx.lineWidth = 1; ctx.beginPath(); ctx.moveTo(x, top); ctx.lineTo(x, bottom); ctx.stroke(); ctx.restore();
+    }
+  };
+  if (haveChart) Chart.register(crosshair);
+
+  const fmtDay = (d, year) => d.toLocaleDateString([], year ? { day: 'numeric', month: 'short', year: 'numeric' } : { day: 'numeric', month: 'short' });
+  function bucketLabel(t, secs) {
+    const d = new Date(t * 1000);
+    if (RANGE === 'all') {  // all time: daily, weekly or 30-day buckets depending on how much history there is
+      if (secs >= 2592000) return d.toLocaleDateString([], { month: 'short', year: 'numeric' });
+      if (secs >= 604800) return 'week of ' + fmtDay(d, true);
+      if (secs >= 86400) return fmtDay(d, d.getFullYear() !== new Date().getFullYear());
+      return fmtDay(d) + ' ' + d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    }
+    if (RANGE === '24h' || RANGE === '1h') return d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    if (RANGE === '7d') return d.toLocaleDateString([], { weekday: 'short' }) + ' ' + d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    return d.toLocaleDateString([], { day: 'numeric', month: 'short' });
+  }
+  function bucketTitle(t, secs) {
+    const d = new Date(t * 1000), end = new Date((t + secs) * 1000);
+    const day = d.toLocaleDateString([], { weekday: 'short', day: 'numeric', month: 'short' });
+    if (RANGE === 'all' && secs >= 604800) return bucketLabel(t, secs);
+    if (secs >= 86400) return RANGE === 'all' ? d.toLocaleDateString([], { weekday: 'short', day: 'numeric', month: 'short', year: 'numeric' }) : day;
+    const hm = x => x.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+    return `${day}, ${hm(d)}–${hm(end)}`;
+  }
+
+  function baseOptions(o) {
+    const P = pal();
+    return {
+      responsive: true, maintainAspectRatio: false, animation: false, interaction: { mode: 'index', intersect: false },
+      layout: { padding: { top: 6, right: 4 } },
+      plugins: {
+        legend: { display: false },
+        tooltip: {
+          backgroundColor: P.surface, titleColor: P.ink2, bodyColor: P.ink, borderColor: P.axis, borderWidth: 1, padding: 10, cornerRadius: 8,
+          boxWidth: 14, boxHeight: o.bar ? 10 : 2, usePointStyle: false, titleFont: { weight: '400', size: 12 }, bodyFont: { weight: '600', size: 13 },
+          callbacks: Object.assign({
+            labelColor: c => ({ borderColor: c.dataset.borderColor || c.dataset.backgroundColor, backgroundColor: c.dataset.borderColor && !o.bar ? c.dataset.borderColor : c.dataset.backgroundColor, borderRadius: 2 }),
+            label: c => ` ${c.dataset.label}: ${c.parsed.y == null ? '–' : (o.fmt || nf.format)(c.parsed.y)}`,
+          }, o.callbacks || {}),
+        },
+      },
+      scales: {
+        x: { stacked: !!o.stacked, grid: { display: false }, border: { color: P.axis }, ticks: { color: P.muted, maxRotation: 0, autoSkip: true, maxTicksLimit: o.xTicks || 7 } },
+        y: { stacked: !!o.stacked, beginAtZero: true, suggestedMax: o.suggestedMax, grid: { color: P.grid, lineWidth: 1 }, border: { display: false }, ticks: { color: P.muted, callback: v => (o.tick || compact)(v), maxTicksLimit: 5 } },
+      },
+    };
+  }
+
+  function lineDS(label, data, color, extra) {
+    return Object.assign({ type: 'line', label, data, borderColor: color, backgroundColor: color, borderWidth: 2, pointRadius: 0, pointHoverRadius: 5, pointHoverBorderWidth: 2, pointHoverBorderColor: pal().surface, pointHoverBackgroundColor: color, tension: .25, spanGaps: false, clip: false }, extra || {});
+  }
+  function barDS(label, data, color, extra) {
+    return Object.assign({ type: 'bar', label, data, backgroundColor: color, borderColor: pal().surface, borderWidth: 2, borderRadius: 4, borderSkipped: 'bottom', maxBarThickness: 24 }, extra || {});
+  }
+
+  const chartKey = {};
+  function ensure(id, type, datasets, labels, opts, legendId) {
+    // A chart is rebuilt when the range or theme changes (or its series count does); on a plain refresh only the
+    // data is swapped. (Overwriting ch.options wholesale breaks Chart.js's internal option proxies.)
+    const key = RANGE + '|' + (document.documentElement.dataset.theme || 'auto') + '|' + datasets.length;
+    let ch = charts[id];
+    if (ch && chartKey[id] !== key) { ch.destroy(); ch = null; delete charts[id]; }
+    if (!ch) {
+      ch = charts[id] = new Chart($('#ch-' + id), { type, data: { labels, datasets }, options: opts });
+      chartKey[id] = key;
+    } else {
+      ch.data.labels = labels;
+      datasets.forEach((nd, i) => { const d = ch.data.datasets[i]; d.data = nd.data; d.label = nd.label; });
+      if (opts.scales.y.suggestedMax !== undefined) ch.options.scales.y.suggestedMax = opts.scales.y.suggestedMax;
+      ch.update('none');
+    }
+    if (legendId) renderLegend($('#' + legendId), ch);
+    renderTable(id, ch);
+    return ch;
+  }
+
+  function renderLegend(box, ch) {
+    box.textContent = '';
+    ch.data.datasets.forEach((ds, i) => {
+      if (ds._nolegend) return;
+      const b = el('button'); b.type = 'button'; b.setAttribute('aria-pressed', String(ch.isDatasetVisible(i)));
+      const key = el('span', ds.type === 'line' ? 'key-line' : 'key-box'); key.style.background = ds.borderColor && ds.type === 'line' ? ds.borderColor : ds.backgroundColor;
+      b.appendChild(key); b.appendChild(el('span', null, ds.label));
+      b.addEventListener('click', () => { ch.setDatasetVisibility(i, !ch.isDatasetVisible(i)); ch.update('none'); b.setAttribute('aria-pressed', String(ch.isDatasetVisible(i))); });
+      box.appendChild(b);
+    });
+  }
+
+  function renderTable(id, ch) {
+    const wrap = $('#tb-' + id + ' .scroll'); if (!wrap) return; wrap.textContent = '';
+    const labels = ch.data.labels, ds = ch.data.datasets.filter(d => !d._nolegend);
+    const t = el('table'), th = el('thead'), hr = el('tr'); hr.appendChild(el('th', null, ''));
+    ds.forEach(d => hr.appendChild(el('th', 'r', d.label))); th.appendChild(hr); t.appendChild(th);
+    const tb = el('tbody'); const step = Math.max(1, Math.ceil(labels.length / 120));
+    for (let i = labels.length - 1; i >= 0; i -= step) { const r = el('tr'); r.appendChild(el('td', null, String(labels[i]))); ds.forEach(d => r.appendChild(el('td', 'r', d.data[i] == null ? '–' : String(d.data[i])))); tb.appendChild(r); }
+    t.appendChild(tb); wrap.appendChild(t);
+  }
+
+  let CUR = null;  // data the chart callbacks read, so they stay correct across refreshes
+  function renderCharts(st) {
+    if (!haveChart) { const e = $('#chartsError'); e.textContent = 'Charts could not load (Chart.js is fetched from a CDN, so this page needs internet access for graphs). All numbers above and below still work.'; e.classList.add('show'); $('#charts').style.display = 'none'; return; }
+    const P = pal(), S = st.series, secs = st.bucket_seconds;
+    CUR = { S, M: st.samples, secs };
+    const labels = S.t.map(t => bucketLabel(t, secs)), title = items => items.length ? bucketTitle(CUR.S.t[items[0].dataIndex], CUR.secs) : '';
+    const ticks = RANGE === '30d' ? 8 : 7;
+    const problems = S.error.map((e, i) => e + S.rejected[i]);
+
+    ensure('req', 'bar', [barDS('Served', S.ok, P.s1), barDS('Failed or rejected', problems, P.crit)], labels,
+      Object.assign(baseOptions({ stacked: true, bar: true, xTicks: ticks, callbacks: { title } }), {}), 'lg-req');
+    ensure('tok', 'bar', [barDS('Prompt tokens', S.prompt, P.s1), barDS('Generated tokens', S.completion, P.s2)], labels,
+      baseOptions({ stacked: true, bar: true, xTicks: ticks, callbacks: { title } }), 'lg-tok');
+    const mx = Math.max.apply(null, S.p95.concat(S.p50).filter(v => v != null).concat([1])), unit = mx > 180000 ? 60000 : 1000, uname = unit === 60000 ? ' min' : ' s';
+    CUR.unit = unit; CUR.uname = uname;
+    const scale = a => a.map(v => v == null ? null : Math.round(v / unit * 100) / 100);
+    ensure('lat', 'line', [lineDS('Median (p50)', scale(S.p50), P.s1), lineDS('Slowest 5% (p95)', scale(S.p95), P.s2)], labels,
+      baseOptions({ fmt: v => fmtMs(v * CUR.unit), tick: v => v + CUR.uname, xTicks: ticks, callbacks: { title } }), 'lg-lat');
+    ensure('tps', 'line', [lineDS('Tokens / second', S.tps, P.s1, { fill: true, backgroundColor: alpha(P.s1, .10) })], labels,
+      baseOptions({ fmt: v => v.toFixed(1) + ' tok/s', tick: v => v, xTicks: ticks, callbacks: { title } }), 'lg-tps');
+
+    const M = st.samples, msecs = M.t.length > 1 ? M.t[1] - M.t[0] : secs, mlabels = M.t.map(t => bucketLabel(t, msecs)), mtitle = items => items.length ? bucketTitle(CUR.M.t[items[0].dataIndex], Math.max(1, Math.round((CUR.M.t[1] || CUR.M.t[0] + 60) - CUR.M.t[0]))) : '';
+    const limit = M.gpu_limit_gb ? M.t.map(() => M.gpu_limit_gb) : [];
+    const memDS = [lineDS('Model memory (GiB)', M.footprint_gb, P.s1, { fill: true, backgroundColor: alpha(P.s1, .10) }), lineDS('Prompt cache (GiB)', M.cache_gb, P.s2)];
+    if (limit.length) memDS.push(lineDS('GPU limit (GiB)', limit, P.muted, { borderWidth: 1.5, pointHoverRadius: 0, borderDash: [], tension: 0 }));
+    ensure('mem', 'line', memDS, mlabels, baseOptions({ fmt: v => v.toFixed(1) + ' GiB', tick: v => v + ' GiB', xTicks: ticks, suggestedMax: M.gpu_limit_gb, callbacks: { title: mtitle } }), 'lg-mem');
+    const qtip = items => items.length ? 'Longest queue: ' + (CUR.M.queued[items[0].dataIndex] || 0) + ' waiting' : '';
+    ensure('load', 'line', [lineDS('Busy', M.busy_pct, P.s1, { fill: true, backgroundColor: alpha(P.s1, .10) })], mlabels,
+      baseOptions({ fmt: v => Math.round(v) + '%', tick: v => v + '%', xTicks: ticks, suggestedMax: 100, callbacks: { title: mtitle, afterBody: qtip } }), 'lg-load');
+    ensure('hist', 'bar', [barDS('Requests', st.prompt_hist.counts, P.s1)], st.prompt_hist.labels, baseOptions({ bar: true, xTicks: 6 }));
+    ensure('hour', 'bar', [barDS('Requests', st.by_hour.counts, P.s1)], st.by_hour.labels, baseOptions({ bar: true, xTicks: 12 }));
+    document.querySelectorAll('.chartbox').forEach(b => b.classList.remove('loading'));
+  }
+  function rebuildCharts() {
+    Object.keys(charts).forEach(k => { charts[k].destroy(); delete charts[k]; });
+    if (STATS) renderCharts(STATS);
+  }
+
+  // ---------------------------------------------------------------- tables & lists
+  const KIND = { ready: ['good', '✓'], restart: ['warn', '↻'], cancel: ['idle', '■'], oom: ['crit', '!'], error: ['crit', '✕'], degrade: ['warn', '▼'], recover: ['good', '▲'], load: ['idle', '↓'], stop: ['idle', '■'], daily: ['idle', '◷'], start: ['idle', '▶'], info: ['idle', 'i'] };
+  const STAT = { ok: ['good', '✓', 'Served'], error: ['crit', '✕', 'Failed'], rejected: ['warn', '!', 'Rejected'], client_gone: ['idle', '–', 'Client left'] };
+  const COLORVAR = { good: '--good', warn: '--warn', crit: '--crit', idle: '--muted' };
+
+  function renderRecent(st) {
+    const box = $('#recent'); box.textContent = '';
+    if (!st.recent.length) { box.appendChild(el('div', 'empty', 'No requests yet.')); return; }
+    const t = el('table'), hr = el('tr');
+    [['Time', ''], ['Model', ''], ['Status', ''], ['From', ''], ['Prompt', 'r'], ['Reply', 'r'], ['First token', 'r'], ['Read t/s', 'r'], ['Write t/s', 'r'], ['Total', 'r'], ['Queued', 'r']].forEach(([h, c]) => hr.appendChild(el('th', c, h)));
+    const th = el('thead'); th.appendChild(hr); t.appendChild(th); const tb = el('tbody');
+    st.recent.forEach(r => {
+      const tr = el('tr'); tr.appendChild(el('td', 'num', fmtTime(r.ts, !isToday(r.ts))));
+      const m = el('td', 'trunc', (r.model || '').split('/').pop()); m.title = r.model || ''; tr.appendChild(m);
+      const [cls, g, lab] = STAT[r.status] || STAT.error; const s = el('td'); const b = el('span', 'badge'); const ico = el('span', 'ico ' + cls, g); ico.setAttribute('aria-hidden', 'true'); b.appendChild(ico); b.appendChild(el('span', null, lab));
+      if (r.stream) b.appendChild(el('span', 'tag', 'stream')); if (r.attempts > 1) b.appendChild(el('span', 'tag', 'retried ×' + (r.attempts - 1)));
+      if (r.images) b.appendChild(el('span', 'tag', '🖼 ' + r.images)); if (r.backend === 'vlm') b.appendChild(el('span', 'tag', 'vision'));
+      s.appendChild(b); tr.appendChild(s);
+      const from = el('td', 'trunc', r.client === '127.0.0.1' || r.client === '::1' ? 'this Mac' : (r.client || '–')); tr.appendChild(from);
+      const pr = el('td', 'r', compact(r.prompt)); if (r.cached) pr.title = r.cached + ' tokens from the prompt cache'; tr.appendChild(pr);
+      const rep = el('td', 'r', r.status === 'ok' ? compact(r.completion) + (r.estimated ? '~' : '') : '–'); if (r.estimated) rep.title = 'estimated (the model did not report usage)'; tr.appendChild(rep);
+      tr.appendChild(el('td', 'r', r.ttft_ms == null ? '–' : fmtMs(r.ttft_ms)));
+      tr.appendChild(el('td', 'r', r.prefill_tps == null ? '–' : compact(r.prefill_tps)));
+      const wr = el('td', 'r', r.decode_tps != null ? r.decode_tps.toFixed(1) : r.tps != null ? r.tps.toFixed(1) + '*' : '–');
+      if (r.decode_tps == null && r.tps != null) wr.title = 'not streamed: overall speed including prompt reading'; tr.appendChild(wr);
+      tr.appendChild(el('td', 'r', fmtMs(r.latency_ms))); tr.appendChild(el('td', 'r', r.queue_ms > 500 ? fmtMs(r.queue_ms) : '–'));
+      tb.appendChild(tr);
+    });
+    t.appendChild(tb); box.appendChild(t);
+  }
+
+  function renderEvents(st) {
+    const ul = $('#events'); ul.textContent = '';
+    if (!st.events.length) { const li = el('li'); li.style.display = 'block'; li.appendChild(el('div', 'empty', 'No events recorded yet. Restarts and memory crashes will show up here.')); ul.appendChild(li); return; }
+    st.events.forEach(e => {
+      const [cls, g] = KIND[e.kind] || KIND.info; const li = el('li');
+      const gl = el('span', 'g', g); gl.style.background = css(COLORVAR[cls]); if (cls === 'warn') gl.style.color = '#1a1a19'; gl.setAttribute('aria-hidden', 'true');
+      li.appendChild(gl); li.appendChild(el('span', 'x', e.text)); const t = el('span', 't', ago(e.ts)); t.title = new Date(e.ts * 1000).toLocaleString(); li.appendChild(t); ul.appendChild(li);
+    });
+  }
+
+  function renderModelsUsage(st) {
+    const box = $('#models'); box.textContent = ''; const bm = st.by_model;
+    if (!bm.labels.length) { box.appendChild(el('div', 'empty', 'No usage in this range.')); return; }
+    const max = Math.max.apply(null, bm.tokens.concat([1]));
+    bm.labels.forEach((l, i) => {
+      const row = el('div', 'row'); const nm = el('span', 'nm', l.split('/').pop()); nm.title = l; row.appendChild(nm);
+      const tr = el('div'); const bar = el('div', 'bar'); bar.style.width = Math.max(2, bm.tokens[i] / max * 100) + '%'; tr.appendChild(bar); row.appendChild(tr);
+      row.appendChild(el('span', 'num ink2', `${compact(bm.tokens[i])} tok · ${compact(bm.requests[i])} req`)); box.appendChild(row);
+      const sp = bm.stats && bm.stats[i];
+      if (sp) { const parts = []; if (sp.decode_tps != null) parts.push('write ' + sp.decode_tps.toFixed(1) + ' tok/s'); else if (sp.avg_tps != null) parts.push('overall ' + sp.avg_tps.toFixed(1) + ' tok/s');
+        if (sp.prefill_tps != null) parts.push('read ' + compact(sp.prefill_tps) + ' tok/s'); if (sp.p50_ttft_ms != null) parts.push('first token ' + fmtMs(sp.p50_ttft_ms)); if (sp.p50_latency_ms != null) parts.push('median total ' + fmtMs(sp.p50_latency_ms));
+        if (parts.length) box.appendChild(el('div', 'speeds', parts.join(' · '))); }
+    });
+  }
+
+  function renderClients(st) {
+    const box = $('#clients'); box.textContent = ''; const bc = st.by_client;
+    if (!bc || !bc.labels.length) { box.appendChild(el('div', 'empty', 'No usage in this range.')); return; }
+    const max = Math.max.apply(null, bc.requests.concat([1]));
+    bc.labels.forEach((l, i) => {
+      const row = el('div', 'row'); row.appendChild(el('span', 'nm', l === '127.0.0.1' || l === '::1' ? 'this Mac' : l === 'unknown' ? 'earlier (not recorded)' : l));
+      const tr = el('div'); const bar = el('div', 'bar'); bar.style.width = Math.max(2, bc.requests[i] / max * 100) + '%'; tr.appendChild(bar); row.appendChild(tr);
+      row.appendChild(el('span', 'num ink2', `${compact(bc.requests[i])} req · ${compact(bc.tokens[i])} tok`)); box.appendChild(row);
+    });
+  }
+
+  // ---------------------------------------------------------------- model registry (local + remote)
+  async function loadModels() {
+    const r = await getJSON('/admin/remotes'); if (!r.ok) return; const d = r.data, body = $('#modelsBody'); body.textContent = '';
+    const row = (name, kind, loc, real, removable) => { const tr = el('tr'); [name, kind, loc, real].forEach(x => tr.appendChild(el('td', 'wrap-ok', x))); const td = el('td'); if (removable) { const b = el('button', 'danger', 'Remove'); b.addEventListener('click', async () => { await getJSON('/admin/remotes?name=' + encodeURIComponent(name), { method: 'DELETE' }); loadModels(); }); td.appendChild(b); } tr.appendChild(td); body.appendChild(tr); };
+    Object.entries(d.aliases || {}).forEach(([a, real]) => row(a, 'local alias', 'this machine', real, false));
+    d.remotes.forEach(m => row(m.name, 'remote', m.host + ':' + m.port, m.model || '(same as name)', true));
+  }
+  $('#addRemote').addEventListener('click', async () => {
+    const name = $('#remName').value.trim(), host = $('#remHost').value.trim(), port = $('#remPort').value.trim(), model = $('#remModel').value.trim(), msg = $('#remoteMsg');
+    if (!name || !host || !port) { msg.textContent = 'name, host and port are required.'; return; }
+    const r = await getJSON('/admin/remotes', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ name, host, port: Number(port), model }) });
+    if (!r.ok) { msg.textContent = (r.data && r.data.error) || 'failed to add model'; return; }
+    msg.textContent = ''; ['#remName', '#remHost', '#remPort', '#remModel'].forEach(s => { $(s).value = ''; }); loadModels();
+  });
+
+  // ---------------------------------------------------------------- model management
+  const mMsg = $('#mMsg');
+  function say(text, ok) { mMsg.textContent = text || ''; mMsg.classList.toggle('okmsg', !!ok); }
+  async function modelAction(action, model, confirmText) {
+    if (confirmText && !confirm(confirmText)) return;
+    say(action === 'load' ? 'Loading ' + model + '…' : '', true);
+    const r = action === 'load'
+      ? await getJSON('/admin/load', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model }) })
+      : await getJSON('/admin/models/' + action, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ model }) });
+    if (!r.ok || (r.data && r.data.ok === false)) say((r.data && r.data.error) || ('failed (HTTP ' + r.status + ')'));
+    else say({ load: 'Loaded ' + model + '.', default: model + ' is now the default.', enable: 'Enabled ' + model + '.', disable: 'Disabled ' + model + '.', delete: 'Deleted the files of ' + model + '.', download: 'Downloading ' + model + ' in the background…' }[action] || '', true);
+    loadModelTable(); loadStatus();
+  }
+  function gb(b) { return b ? (b / 1024 ** 3).toFixed(1) + ' GB' : '–'; }
+  let modelTimer = null;
+  async function loadModelTable() {
+    const r = await getJSON('/admin/models'); if (!r.ok) return;
+    const d = r.data, body = $('#mBody'); body.textContent = '';
+    LAST_MODELS = d.models; if (d.gpu_limit_gib) GPU_GIB = d.gpu_limit_gib; if (d.disk_free_gib != null) DISK_FREE_GIB = d.disk_free_gib;
+    $('#modelsSub').textContent = `Models on this Mac (GPU memory ${d.gpu_limit_gib != null ? d.gpu_limit_gib.toFixed(0) + ' GB' : '?'}, disk free ${d.disk_free_gib != null ? d.disk_free_gib.toFixed(0) + ' GB' : '?'}). Requests that don't name a model go to the default. Disabled models are refused and hidden from /v1/models.`;
+    let downloading = false;
+    d.models.forEach(m => {
+      const tr = el('tr'); if (!m.enabled) tr.className = 'off';
+      const name = el('td', 'wrap-ok'); name.appendChild(el('span', null, m.id)); (m.aliases || []).forEach(a => name.appendChild(el('span', 'tag', a))); tr.appendChild(name);
+      tr.appendChild(el('td', 'r', m.downloaded ? gb(m.size_bytes) : '–'));
+      tr.appendChild(el('td', null, m.downloaded ? (m.vision ? 'text + images' : 'text') + (m.kind ? ' · ' + m.kind : '') : '–'));
+      const st = el('td'); const bits = [];
+      if (m.loaded) bits.push('● loaded'); if (m.default) bits.push('★ default'); if (!m.enabled) bits.push('disabled');
+      if (m.downloaded && !m.fits) bits.push('⚠ may not fit');
+      const dl = m.download;
+      if (dl && dl.state === 'downloading') {
+        downloading = true; bits.push('downloading… ' + (dl.total_bytes ? Math.min(99, Math.round(dl.done_bytes / dl.total_bytes * 100)) + '% of ' + gb(dl.total_bytes) : gb(dl.done_bytes)));
+      } else if (dl && dl.state === 'error') bits.push('download failed: ' + (dl.error || ''));
+      else if (m.partial) bits.push(`partly downloaded (${gb(m.size_bytes)}, ${m.missing_files} file${m.missing_files === 1 ? '' : 's'} missing)`);
+      else if (!m.downloaded) bits.push('not downloaded');
+      st.appendChild(el('span', null, bits.join(' · ') || 'ready to use'));
+      if (dl && dl.state === 'downloading' && dl.total_bytes) { const pg = el('div', 'prog'); const f = el('div'); f.style.width = Math.min(100, dl.done_bytes / dl.total_bytes * 100) + '%'; pg.appendChild(f); st.appendChild(pg); }
+      tr.appendChild(st);
+      const acts = el('td'); const a = el('div', 'acts');
+      const btn = (label, fn, cls) => { const b = el('button', cls || null, label); b.addEventListener('click', fn); a.appendChild(b); return b; };
+      if (m.downloaded && m.enabled && !m.loaded) btn('Load now', () => modelAction('load', m.id, `Load ${m.id} now? The current model is unloaded (requests in progress are not interrupted: it waits for them).`));
+      if (m.downloaded && !m.default) btn('Make default', () => modelAction('default', m.id));
+      if (!m.default && !m.loaded) btn(m.enabled ? 'Disable' : 'Enable', () => modelAction(m.enabled ? 'disable' : 'enable', m.id));
+      if (!m.downloaded && !(dl && dl.state === 'downloading')) btn(m.partial ? 'Resume download' : dl ? 'Retry download' : 'Download', () => modelAction('download', m.id));
+      if ((m.downloaded || m.partial) && !m.default && !m.loaded && !(dl && dl.state === 'downloading')) btn('Delete files', () => modelAction('delete', m.id, `Delete the downloaded files of ${m.id} (${gb(m.size_bytes)})? You can download it again later.`), 'danger');
+      acts.appendChild(a); tr.appendChild(acts); body.appendChild(tr);
+    });
+    clearTimeout(modelTimer); modelTimer = setTimeout(loadModelTable, downloading ? 3000 : 30000);
+    if (wasDownloading && !downloading) loadRecommended();  // a download finished: refresh the "Downloaded" marks
+    wasDownloading = downloading; hfBarUpdate();
+  }
+  let wasDownloading = false;
+  $('#dlBtn').addEventListener('click', () => { const n = $('#dlName').value.trim(); if (!n) { say('Enter a Hugging Face model name.'); return; } $('#dlName').value = ''; modelAction('download', n); });
+  $('#dlName').addEventListener('keydown', e => { if (e.key === 'Enter') $('#dlBtn').click(); });
+
+  // ---------------------------------------------------------------- shared bits for the finder + recommendations
+  let GPU_GIB = null, DISK_FREE_GIB = null, LAST_MODELS = null;
+  const FIT = { fits: ['good', '✓', 'fits', 'Fits in this Mac\'s GPU memory with room for context'], tight: ['warn', '!', 'tight', 'fits but leaves little room for context'], too_big: ['crit', '✕', 'too big', 'Too big for this Mac\'s GPU memory'] };
+  function fitBadge(fit) {
+    const f = FIT[fit]; if (!f) return el('span', 'muted', '–');
+    const b = el('span', 'badge'); b.title = f[3]; const ico = el('span', 'ico ' + f[0], f[1]); ico.setAttribute('aria-hidden', 'true');
+    b.appendChild(ico); b.appendChild(el('span', null, f[2])); return b;
+  }
+  function hfLink(id, cls) {
+    const a = el('a', cls || null, id); a.href = 'https://huggingface.co/' + id.split('/').map(encodeURIComponent).join('/');
+    a.target = '_blank'; a.rel = 'noopener'; return a;
+  }
+
+  // ---------------------------------------------------------------- recommended for this Mac
+  let recInit = false;
+  async function loadRecommended() {
+    let r; try { r = await getJSON('/admin/recommended'); } catch (e) { r = null; }
+    const box = $('#recList');
+    if (!r || !r.ok || !r.data) { box.textContent = ''; box.appendChild(el('div', 'empty', 'Could not load recommendations.')); return; }
+    const d = r.data; if (d.gpu_limit_gib && !GPU_GIB) GPU_GIB = d.gpu_limit_gib;
+    $('#recSum').textContent = 'Recommended for this Mac' + (d.gpu_limit_gib ? ` (${d.gpu_limit_gib.toFixed(0)} GB GPU memory)` : '');
+    box.textContent = '';
+    if (!d.models.length) box.appendChild(el('div', 'empty', 'No suggestions for this Mac.'));
+    d.models.forEach(m => {
+      const c = el('div', 'rec'); c.appendChild(hfLink(m.id, 'id'));
+      const meta = el('div', 'foot'); meta.appendChild(el('span', 'num ink2', m.gib != null ? m.gib.toFixed(1) + ' GB' : '–')); meta.appendChild(fitBadge(m.fit)); c.appendChild(meta);
+      if (m.use) c.appendChild(el('div', 'use', m.use));
+      const foot = el('div', 'foot'); const info = el('span', 'note');
+      const lm = LAST_MODELS && LAST_MODELS.find(x => x.id === m.id), busy = lm && lm.download && lm.download.state === 'downloading';
+      if (m.downloaded) { const b = el('span', 'badge'); const ico = el('span', 'ico good', '✓'); ico.setAttribute('aria-hidden', 'true'); b.appendChild(ico); b.appendChild(el('span', null, 'Downloaded')); foot.appendChild(b); }
+      else if (busy) foot.appendChild(el('span', 'note', 'Downloading…'));
+      else {
+        const b = el('button', 'small', 'Download'); b.type = 'button'; b.setAttribute('aria-label', 'Download ' + m.id);
+        if (m.fit === 'too_big') { b.disabled = true; b.title = 'Too big for this Mac'; }
+        b.addEventListener('click', async () => {
+          if (!confirm(`Download ${m.id}${m.gib != null ? ' (' + m.gib.toFixed(1) + ' GB)' : ''}? It downloads in the background.`)) return;
+          b.disabled = true; info.className = 'note'; info.textContent = 'Starting…';
+          let res; try { res = await postJSON('/admin/models/download', { model: m.id }); } catch (e) { res = { ok: false, status: 0, data: { error: e.message } }; }
+          if (!res.ok || (res.data && res.data.ok === false)) { b.disabled = false; info.className = 'note errmsg'; info.textContent = errText(res.data) || 'failed (HTTP ' + res.status + ')'; return; }
+          info.className = 'note okmsg'; info.textContent = 'Downloading in the background…'; loadModelTable();
+        });
+        foot.appendChild(b);
+      }
+      foot.appendChild(info); c.appendChild(foot); box.appendChild(c);
+    });
+    if (!recInit) { recInit = true; $('#recBox').open = (LAST_MODELS ? LAST_MODELS.filter(x => x.downloaded).length : 0) < 2; }
+  }
+
+  // ---------------------------------------------------------------- find models on Hugging Face
+  const hf = { q: $('#hfQ'), author: $('#hfAuthor'), kind: $('#hfKind'), min: $('#hfMin'), max: $('#hfMax'), sort: $('#hfSort') };
+  const hfFits = $('#hfFits'), hfSel = new Map();  // selected id -> size in bytes (null when unknown); kept across searches
+  let hfSeq = 0, hfTimer = null, HF = null, hfBusy = false;
+  (function restoreFilters() {
+    let f = null; try { f = JSON.parse(store('hfFilters') || 'null'); } catch (e) { }
+    if (!f || typeof f !== 'object') return;
+    Object.keys(hf).forEach(k => { if (typeof f[k] === 'string' && (hf[k].tagName !== 'SELECT' || [...hf[k].options].some(o => o.value === f[k]))) hf[k].value = f[k]; });
+    hfFits.setAttribute('aria-pressed', String(!!f.fits));
+  })();
+  function hfSave() { const f = { fits: hfFits.getAttribute('aria-pressed') === 'true' }; Object.keys(hf).forEach(k => { f[k] = hf[k].value; }); store('hfFilters', JSON.stringify(f)); }
+  function hfSoon() { hfSave(); clearTimeout(hfTimer); hfTimer = setTimeout(hfSearch, 400); }
+  function hfEmpty(text, err) { const box = $('#hfRes'); box.textContent = ''; box.appendChild(el('div', 'empty' + (err ? ' errmsg' : ''), text)); }
+  const fitsMax = () => GPU_GIB ? String(Math.floor(GPU_GIB * 0.85 * 10) / 10) : '';
+
+  async function hfSearch() {
+    clearTimeout(hfTimer); hfSave();
+    const seq = ++hfSeq, st = $('#hfStatus');
+    const p = new URLSearchParams({ q: hf.q.value.trim(), author: hf.author.value.trim(), kind: hf.kind.value, min_gb: hf.min.value, max_gb: hf.max.value, sort: hf.sort.value });
+    st.textContent = 'Searching Hugging Face…'; $('#hfRes').setAttribute('aria-busy', 'true');
+    if (!HF) hfEmpty('Searching…');
+    let r; try { r = await getJSON('/admin/hf/search?' + p.toString()); } catch (e) { r = { ok: false, status: 0, data: { error: e.message } }; }
+    if (seq !== hfSeq) return;  // a newer search is on its way
+    $('#hfRes').removeAttribute('aria-busy');
+    if (!r.ok || !r.data || !Array.isArray(r.data.results)) {
+      const why = errText(r.data) || (r.status ? 'HTTP ' + r.status : 'no answer from the server');
+      st.textContent = ''; HF = null; hfEmpty('Search failed: ' + why + '.', true); $('#hfNote').textContent = ''; return;
+    }
+    HF = r.data; if (HF.gpu_limit_gib) GPU_GIB = HF.gpu_limit_gib; if (HF.disk_free_gib != null) DISK_FREE_GIB = HF.disk_free_gib;
+    st.textContent = HF.results.length ? `${HF.results.length} model${HF.results.length === 1 ? '' : 's'} found` : '';
+    renderHF();
+  }
+
+  function renderHF() {
+    const box = $('#hfRes'); box.textContent = ''; $('#hfNote').textContent = HF.note || '';
+    if (!HF.results.length) { hfEmpty('No models match these filters.'); hfBarUpdate(); return; }
+    const t = el('table'), th = el('thead'), hr = el('tr');
+    [['', ''], ['Model', ''], ['Size', 'r'], ['Bits', ''], ['Type', ''], ['Fit', ''], ['Downloads', 'r'], ['Updated', '']].forEach(([h, c]) => hr.appendChild(el('th', c, h)));
+    hr.firstChild.appendChild(el('span', 'sr', 'Select'));
+    th.appendChild(hr); t.appendChild(th); const tb = el('tbody');
+    HF.results.forEach(m => {
+      const tr = el('tr'), blocked = m.fit === 'too_big' || m.downloaded || m.downloading;
+      const ctd = el('td'), cb = el('input'); cb.type = 'checkbox'; cb.setAttribute('aria-label', 'Select ' + m.id);
+      cb.disabled = blocked || hfBusy; cb.checked = !blocked && hfSel.has(m.id);
+      if (blocked) { cb.title = m.downloaded ? 'Already downloaded' : m.downloading ? 'Downloading now' : 'Too big for this Mac'; hfSel.delete(m.id); }
+      cb.addEventListener('change', () => { if (cb.checked) hfSel.set(m.id, m.size_bytes || null); else hfSel.delete(m.id); hfBarUpdate(); });
+      ctd.appendChild(cb); tr.appendChild(ctd);
+      const name = el('td', 'wrap-ok mname'); name.appendChild(hfLink(m.id));
+      if (m.downloaded) name.appendChild(el('span', 'tag', 'downloaded')); else if (m.downloading) name.appendChild(el('span', 'tag', 'downloading'));
+      if (m.gated) { const g = el('span', 'tag warn', 'gated'); g.title = 'Needs accepting the licence on Hugging Face (and a token) before it can be downloaded'; name.appendChild(g); }
+      tr.appendChild(name);
+      tr.appendChild(el('td', 'r', m.size_bytes ? gb(m.size_bytes) : '–'));
+      tr.appendChild(el('td', 'num', m.bits ? m.bits + '-bit' : '–'));
+      const ty = el('td'); if (m.vision) { const v = el('span', 'tag first', 'vision'); v.title = 'Understands images as well as text'; ty.appendChild(v); } else ty.appendChild(el('span', 'ink2', 'text')); tr.appendChild(ty);
+      const ft = el('td'); ft.appendChild(fitBadge(m.fit)); tr.appendChild(ft);
+      const dl = el('td', 'r', m.downloads == null ? '–' : compact(m.downloads)); if (m.downloads != null) dl.title = nf.format(m.downloads) + ' downloads' + (m.likes != null ? ' · ' + nf.format(m.likes) + ' likes' : ''); tr.appendChild(dl);
+      tr.appendChild(el('td', 'num', m.updated ? String(m.updated).slice(0, 10) : '–'));
+      tb.appendChild(tr);
+    });
+    t.appendChild(tb); box.appendChild(t); hfBarUpdate();
+  }
+
+  function hfBarUpdate() {
+    const n = hfSel.size; let bytes = 0, unknown = 0; hfSel.forEach(s => { if (s) bytes += s; else unknown++; });
+    const total = bytes ? gb(bytes) : '0 GB', free = DISK_FREE_GIB != null ? DISK_FREE_GIB.toFixed(0) + ' GB' : '? GB';
+    const txt = $('#hfSelTxt'); txt.textContent = `${n} selected · ${total} total${unknown ? ' (+' + unknown + ' of unknown size)' : ''} · ${free} free on disk`;
+    txt.classList.toggle('errmsg', DISK_FREE_GIB != null && bytes / 1024 ** 3 > DISK_FREE_GIB - 20);
+    $('#hfDl').disabled = !n || hfBusy; $('#hfDl').textContent = hfBusy ? 'Downloading…' : 'Download selected';
+  }
+
+  $('#hfDl').addEventListener('click', async () => {
+    const ids = [...hfSel.keys()]; if (!ids.length || hfBusy) return;
+    let bytes = 0; hfSel.forEach(s => { bytes += s || 0; });
+    if (!confirm(`Download ${ids.length} model${ids.length === 1 ? '' : 's'}${bytes ? ' (' + gb(bytes) + ')' : ''}? They download in the background into the Hugging Face cache.`)) return;
+    hfBusy = true; hfBarUpdate(); if (HF) renderHF();
+    const log = $('#hfLog'); log.textContent = '';
+    for (const id of ids) {
+      const li = el('li', 'muted', id + ': starting…'); log.appendChild(li);
+      let r; try { r = await postJSON('/admin/models/download', { model: id }); } catch (e) { r = { ok: false, status: 0, data: { error: e.message } }; }
+      const ok = r.ok && !(r.data && r.data.ok === false);
+      li.className = ok ? 'okmsg' : 'errmsg';
+      li.textContent = (ok ? '✓ ' : '✕ ') + id + ': ' + (ok ? 'downloading in the background' : errText(r.data) || 'failed (HTTP ' + r.status + ')');
+      if (ok) { hfSel.delete(id); const m = HF && HF.results.find(x => x.id === id); if (m) m.downloading = true; }
+    }
+    hfBusy = false; if (HF) renderHF(); hfBarUpdate(); loadModelTable(); loadRecommended();
+  });
+
+  hfFits.addEventListener('click', async () => {
+    const on = hfFits.getAttribute('aria-pressed') !== 'true';
+    if (on && !GPU_GIB) await loadModelTable();
+    if (on && !GPU_GIB) { $('#hfStatus').textContent = 'This Mac\'s GPU memory is not known yet: load a model once, then try again.'; return; }
+    hfFits.setAttribute('aria-pressed', String(on)); hf.max.value = on ? fitsMax() : ''; hfSoon();
+  });
+  hf.max.addEventListener('input', () => { if (hfFits.getAttribute('aria-pressed') === 'true' && hf.max.value !== fitsMax()) hfFits.setAttribute('aria-pressed', 'false'); });
+  [hf.q, hf.author, hf.min, hf.max].forEach(i => {
+    i.addEventListener('input', hfSoon);
+    i.addEventListener('keydown', e => { if (e.key === 'Enter') { e.preventDefault(); hfSearch(); } });
+  });
+  [hf.kind, hf.sort].forEach(s => s.addEventListener('change', hfSoon));
+  $('#hfGo').addEventListener('click', hfSearch);
+  hfEmpty('Type a search, pick filters, or press Search to look up models.');
+  hfBarUpdate();
+
+  // ---------------------------------------------------------------- connect an app
+  let CX = null;
+  const CX_TABS = [['curl', 'curl'], ['python', 'Python'], ['js', 'JavaScript'], ['opencode', 'OpenCode'], ['continue', 'Continue'], ['generic', 'Any OpenAI-compatible app']];
+  let cxTab = CX_TABS.some(t => t[0] === store('cxTab')) ? store('cxTab') : 'curl';
+  const q = JSON.stringify, sq = s => "'" + String(s).replace(/'/g, "'\\''") + "'";
+  function snippet(tab, base, model, key, ctx) {
+    const body = JSON.stringify({ model, messages: [{ role: 'user', content: 'Hello!' }] });
+    if (tab === 'curl') return `curl ${sq(base + '/chat/completions')} \\\n  -H "Content-Type: application/json" \\\n  -H ${sq('Authorization: Bearer ' + key)} \\\n  -d ${sq(body)}`;
+    if (tab === 'python') return `from openai import OpenAI\n\nclient = OpenAI(base_url=${q(base)}, api_key=${q(key)})\nresp = client.chat.completions.create(\n    model=${q(model)},\n    messages=[{"role": "user", "content": "Hello!"}],\n)\nprint(resp.choices[0].message.content)`;
+    if (tab === 'js') return `import OpenAI from "openai";\n\nconst client = new OpenAI({ baseURL: ${q(base)}, apiKey: ${q(key)} });\nconst resp = await client.chat.completions.create({\n  model: ${q(model)},\n  messages: [{ role: "user", content: "Hello!" }],\n});\nconsole.log(resp.choices[0].message.content);`;
+    if (tab === 'opencode') {
+      const m = {}; m[model] = { name: model }; if (ctx) m[model].limit = { context: ctx, output: Math.min(16384, Math.max(1024, Math.floor(ctx / 4))) };
+      return JSON.stringify({ $schema: 'https://opencode.ai/config.json', provider: { local: { npm: '@ai-sdk/openai-compatible', name: (STATUS && STATUS.name) || 'Local LLM server', options: { baseURL: base, apiKey: key }, models: m } } }, null, 2);
+    }
+    if (tab === 'continue') return `models:\n  - name: ${q(model.split('/').pop() + ' (local)')}\n    provider: openai\n    model: ${q(model)}\n    apiBase: ${q(base)}\n    apiKey: ${q(key)}${ctx ? `\n    defaultCompletionOptions:\n      contextLength: ${ctx}` : ''}\n    roles:\n      - chat\n      - edit\n      - apply`;
+    return `Base URL:  ${base}\nAPI key:   ${key}\nModel:     ${model}${ctx ? `\nContext:   ${nf.format(ctx)} tokens` : ''}\n\nPick "OpenAI-compatible" (or "OpenAI" with a custom base URL) as the provider.`;
+  }
+  function renderSnippet() {
+    if (!CX) return;
+    const key = CX.key_required ? 'YOUR_KEY' : 'local';
+    $('#cxFile').textContent = { curl: 'Run in a terminal.', python: 'Needs: pip install openai', js: 'Needs: npm install openai', opencode: 'Put this in opencode.json (in your project, or ~/.config/opencode/opencode.json), then pick the model with /models.', continue: 'Add this entry under models: in ~/.continue/config.yaml.', generic: 'Enter these in the app\'s OpenAI-compatible provider settings.' }[cxTab] || '';
+    $('#cxCode').textContent = snippet(cxTab, $('#cxBase').value, $('#cxModel').value, key, CX.context_length);
+    document.querySelectorAll('#cxTabs button').forEach(b => { const on = b.dataset.tab === cxTab; b.setAttribute('aria-selected', String(on)); b.tabIndex = on ? 0 : -1; });
+    $('#cxPanel').setAttribute('aria-labelledby', 'cxTab-' + cxTab);
+  }
+  function fillSelect(sel, values, keep, label) {
+    sel.textContent = ''; values.forEach(v => { const o = el('option', null, label ? label(v) : v); o.value = v; sel.appendChild(o); });
+    if (keep != null && values.indexOf(keep) >= 0) sel.value = keep;
+  }
+  function renderConnect() {
+    const d = CX, base = $('#cxBase'), model = $('#cxModel');
+    fillSelect(base, d.base_urls || [], base.value || store('cxBase'));
+    const presets = d.presets || [];
+    fillSelect(model, d.models || [], model.value || d.default_model,
+      v => v + (presets.indexOf(v) >= 0 ? ' (preset)' : '') + (v === d.default_model ? ' (default)' : '') + (v === d.loaded ? ' (loaded)' : ''));
+    $('#cxKey').textContent = d.key_required ? 'An API key is required: replace YOUR_KEY with one of the keys in config.json (api_keys).' : 'No API key needed: any value works, so the snippets use "local".';
+    const lan = $('#cxLan'); lan.hidden = !!d.lan; lan.textContent = '';
+    if (!d.lan) {
+      lan.appendChild(document.createTextNode('Only this Mac can connect right now. To let other machines on your network connect, set listen_host to 0.0.0.0 in Settings and restart the server. '));
+      const b = el('button', 'small', 'Open Settings'); b.type = 'button'; b.addEventListener('click', () => openSettings('listen_host')); lan.appendChild(b);
+    }
+    const tabs = $('#cxTabs'); if (!tabs.childElementCount) CX_TABS.forEach(([id, label]) => {
+      const b = el('button', null, label); b.type = 'button'; b.id = 'cxTab-' + id; b.dataset.tab = id; b.setAttribute('role', 'tab'); b.setAttribute('aria-controls', 'cxPanel');
+      b.addEventListener('click', () => { cxTab = id; store('cxTab', id); renderSnippet(); });
+      b.addEventListener('keydown', e => {
+        const i = CX_TABS.findIndex(t => t[0] === id), n = e.key === 'ArrowRight' ? i + 1 : e.key === 'ArrowLeft' ? i - 1 : null;
+        if (n == null) return; e.preventDefault(); const t = CX_TABS[(n + CX_TABS.length) % CX_TABS.length][0]; cxTab = t; store('cxTab', t); renderSnippet(); $('#cxTab-' + t).focus();
+      });
+      tabs.appendChild(b);
+    });
+    renderSnippet();
+  }
+  async function loadConnect() {
+    let r; try { r = await getJSON('/admin/connect'); } catch (e) { r = null; }
+    if (!r || !r.ok || !r.data) { $('#cxKey').textContent = 'Could not load connection details' + (r ? ' (HTTP ' + r.status + ')' : '') + '.'; return; }
+    CX = r.data; renderConnect();
+  }
+  $('#cxBase').addEventListener('change', () => { store('cxBase', $('#cxBase').value); renderSnippet(); });
+  $('#cxModel').addEventListener('change', renderSnippet);
+  async function copyText(text) {
+    try { if (navigator.clipboard && window.isSecureContext) { await navigator.clipboard.writeText(text); return true; } } catch (e) { }
+    const ta = el('textarea'); ta.value = text; ta.setAttribute('readonly', ''); ta.style.position = 'fixed'; ta.style.opacity = '0'; ta.style.top = '0'; document.body.appendChild(ta);
+    ta.select(); let ok = false; try { ok = document.execCommand('copy'); } catch (e) { } ta.remove(); return ok;
+  }
+  $('#cxCopy').addEventListener('click', async () => {
+    const b = $('#cxCopy'), ok = await copyText($('#cxCode').textContent);
+    b.textContent = ok ? 'Copied' : 'Copy failed'; setTimeout(() => { b.textContent = 'Copy'; }, 1500);
+  });
+  const cxBox = $('#cxBox');
+  if (store('cxOpen') === '1') cxBox.open = true;
+  cxBox.addEventListener('toggle', () => { store('cxOpen', cxBox.open ? '1' : '0'); if (cxBox.open) loadConnect(); });
+
+  // ---------------------------------------------------------------- settings
+  let SET = null;
+  const setDirty = new Map();  // key -> function returning the value to send (null = back to the default)
+  const SRC = { default: ['default', 'Not set: the built-in default applies'], config: ['config.json', 'Set in config.json'], env: ['env var', 'Set by an environment variable (LLM_SERVER_…), which overrides config.json; change it there'] };
+  const truthy = v => !(v == null || v === false || v === 0 || (typeof v === 'string' && ['', '0', 'false', 'off', 'no'].indexOf(v.trim().toLowerCase()) >= 0));
+  const showDefault = v => v == null ? 'automatic' : typeof v === 'object' ? JSON.stringify(v) : String(v);
+
+  function setMsg(text, ok) { const m = $('#setMsg'); m.textContent = text || ''; m.classList.toggle('okmsg', !!ok); }
+  function setBarUpdate() { const n = setDirty.size; $('#setSave').disabled = !n || !SET || !SET.editable; $('#setDiscard').disabled = !n; $('#setSave').textContent = n ? `Save ${n} change${n === 1 ? '' : 's'}` : 'Save'; }
+
+  function settingRow(s) {
+    const ro = !!s.readonly || !SET.editable, id = 'set-' + s.key;
+    const row = el('div', 'srow'); row.dataset.key = s.key; row.dataset.level = s.level; row.dataset.text = (s.key + ' ' + (s.doc || '')).toLowerCase();
+    const left = el('div'); const kl = el('label', 'key', s.key); kl.htmlFor = id; left.appendChild(kl);
+    const src = SRC[s.source] || [s.source, '']; const st = el('span', 'tag', src[0]); st.title = src[1]; left.appendChild(st);
+    if (s.pending) { const p = el('span', 'tag warn', 'pending restart'); p.title = 'Saved in config.json; applies after a server restart'; left.appendChild(p); }
+    if (s.level === 'advanced') left.appendChild(el('span', 'tag', 'advanced'));
+    if (s.doc) left.appendChild(el('div', 'doc', s.doc));
+    row.appendChild(left);
+    const ctl = el('div', 'ctl'); row.appendChild(ctl);
+    const err = el('div', 'serr'); err.setAttribute('aria-live', 'polite'); const info = el('div', 'sinfo');
+    const cur = s.pending ? (s.saved == null ? s.default : s.saved) : s.value;
+    const mark = getter => { setDirty.set(s.key, getter); row.classList.add('dirty'); info.textContent = ''; setBarUpdate(); };
+    let input, getter, reset;
+
+    if (s.key === 'api_keys') {
+      const v = s.value || {}, labels = v.labels || [];
+      ctl.appendChild(el('span', 'ink2', `${v.keys || 0} key${v.keys === 1 ? '' : 's'}${labels.length ? ': ' + labels.join(', ') : ''} — edit in config.json`));
+      return row;
+    }
+    if (s.type === 'bool') {
+      input = el('input'); input.type = 'checkbox'; input.checked = truthy(cur);
+      getter = () => input.checked; input.addEventListener('change', () => mark(getter));
+      reset = () => { input.checked = truthy(s.default); };
+    } else if (s.type.indexOf('choice:') === 0) {
+      input = el('select', 'inp'); s.type.slice(7).split('|').forEach(o => { const op = el('option', null, o); op.value = o; input.appendChild(op); });
+      input.value = cur == null ? s.default : String(cur);
+      getter = () => input.value; input.addEventListener('change', () => mark(getter));
+      reset = () => { input.value = s.default; };
+    } else if (s.type === 'json') {
+      input = el('textarea', 'inp'); input.spellcheck = false; input.value = cur == null ? '' : JSON.stringify(cur, null, 2);
+      input.rows = Math.min(8, Math.max(2, input.value.split('\n').length)); input.placeholder = 'default: ' + showDefault(s.default);
+      const parse = () => { const v = input.value.trim(); return v ? JSON.parse(v) : null; };
+      getter = () => { try { return parse(); } catch (e) { throw new Error(s.key + ': invalid JSON (' + e.message + ')'); } };
+      input.addEventListener('input', () => {
+        let bad = ''; try { parse(); } catch (e) { bad = 'Invalid JSON: ' + e.message; }
+        input.setAttribute('aria-invalid', String(!!bad)); err.textContent = bad; mark(getter);
+      });
+      reset = () => { input.value = ''; input.removeAttribute('aria-invalid'); err.textContent = ''; };
+    } else {
+      const numeric = s.type === 'int' || s.type === 'float';
+      input = el('input', 'inp' + (numeric ? ' num' : '')); input.type = numeric ? 'number' : 'text';
+      if (numeric) input.step = s.type === 'int' ? '1' : 'any';
+      input.value = cur == null ? '' : String(cur); input.placeholder = 'default: ' + showDefault(s.default);
+      getter = () => {
+        const v = input.value.trim(); if (v === '') return null; if (!numeric) return input.value;
+        const n = Number(v); if (!isFinite(n)) throw new Error(s.key + ': not a number');
+        if (s.type === 'int' && !Number.isInteger(n)) throw new Error(s.key + ': must be a whole number'); return n;
+      };
+      input.addEventListener('input', () => mark(getter));
+      reset = () => { input.value = ''; };
+    }
+    input.id = id; input.disabled = ro; if (s.doc) input.title = s.doc;
+    ctl.appendChild(input);
+    if (!ro && s.saved != null) {
+      const rb = el('button', 'small', 'Reset'); rb.type = 'button'; rb.title = 'Reset to the default (' + showDefault(s.default) + ')'; rb.setAttribute('aria-label', 'Reset ' + s.key + ' to its default');
+      rb.addEventListener('click', () => { reset(); mark(() => null); info.textContent = 'Goes back to the default (' + showDefault(s.default) + ') when you save.'; });
+      ctl.appendChild(rb);
+    }
+    ctl.appendChild(err); ctl.appendChild(info);
+    return row;
+  }
+
+  function renderSettings() {
+    const box = $('#setList'); box.textContent = ''; setDirty.clear(); setBarUpdate();
+    $('#setPath').textContent = 'Server settings, saved to ' + (SET.config_path || 'config.json') + '. Environment variables override config.json. Most changes apply after a server restart.';
+    $('#setRO').hidden = !!SET.editable;
+    $('#setRestart').hidden = !SET.restart_needed || !SET.editable;
+    const groups = (SET.groups || []).slice(), known = groups.map(g => g[0]);
+    if (SET.settings.some(s => known.indexOf(s.group) < 0)) groups.push(['__other', 'Other']);
+    groups.forEach(([gid, label]) => {
+      const items = SET.settings.filter(s => gid === '__other' ? known.indexOf(s.group) < 0 : s.group === gid); if (!items.length) return;
+      const fs = el('fieldset', 'sgroup'); fs.appendChild(el('legend', null, label));
+      items.forEach(s => fs.appendChild(settingRow(s))); box.appendChild(fs);
+    });
+    $('#setAdvLbl').textContent = `Show advanced (${SET.settings.filter(s => s.level === 'advanced').length})`;
+    filterSettings();
+  }
+  function filterSettings() {
+    const adv = $('#setAdv').checked, term = $('#setQ').value.trim().toLowerCase(); let shown = 0;
+    document.querySelectorAll('#setList .sgroup').forEach(fs => {
+      let any = false;
+      fs.querySelectorAll('.srow').forEach(r => {
+        const match = !term || r.dataset.text.indexOf(term) >= 0;
+        const vis = r.classList.contains('dirty') || (match && (adv || r.dataset.level !== 'advanced' || !!term));
+        r.hidden = !vis; if (vis) { any = true; shown++; }
+      });
+      fs.hidden = !any;
+    });
+    let em = $('#setEmpty'); if (!shown && !em) { em = el('div', 'empty', 'No settings match.'); em.id = 'setEmpty'; $('#setList').appendChild(em); } else if (shown && em) em.remove();
+  }
+  async function loadSettings() {
+    let r; try { r = await getJSON('/admin/settings'); } catch (e) { r = null; }
+    if (!r || !r.ok || !r.data || !Array.isArray(r.data.settings)) { const b = $('#setList'); b.textContent = ''; b.appendChild(el('div', 'empty errmsg', 'Could not load settings' + (r ? ' (HTTP ' + r.status + ')' : '') + '.')); return false; }
+    SET = r.data; renderSettings(); return true;
+  }
+  async function saveSettings() {
+    const changes = {};
+    try { setDirty.forEach((get, k) => { if (k !== 'api_keys') changes[k] = get(); }); } catch (e) { setMsg(e.message); return; }
+    const n = Object.keys(changes).length; if (!n) return;
+    $('#setSave').disabled = true; setMsg('Saving…', true);
+    let r; try { r = await postJSON('/admin/settings', { changes }); } catch (e) { r = { ok: false, status: 0, data: { error: e.message } }; }
+    if (!r.ok || !r.data || r.data.ok === false || !Array.isArray(r.data.settings)) { setMsg('Not saved: ' + (errText(r.data) || 'HTTP ' + r.status)); setBarUpdate(); return; }  // edits stay in place
+    SET = r.data; renderSettings();
+    setMsg(`Saved ${n} setting${n === 1 ? '' : 's'} to config.json.` + (SET.restart_needed ? ' Restart the server to apply.' : ''), true);
+  }
+  async function restartServer() {
+    if (!confirm('Restart the server now to apply the saved settings? The model is unloaded and loaded again; requests in progress are cut off.')) return;
+    const btn = $('#setRestartBtn'), msg = $('#setRestartMsg'); btn.disabled = true; msg.className = 'note'; msg.textContent = 'restarting…';
+    const before = STATUS && STATUS.ready_since;
+    let r; try { r = await postJSON('/admin/restart_server', {}); } catch (e) { r = null; }
+    if (r && (!r.ok || (r.data && r.data.ok === false))) { msg.className = 'note errmsg'; msg.textContent = 'Could not restart: ' + (errText(r.data) || 'HTTP ' + r.status); btn.disabled = false; return; }
+    // A new listen_port: wait for the server on that port, then move this page there.
+    const newPort = r && r.data && r.data.port ? String(r.data.port) : null;
+    const curPort = location.port || (location.protocol === 'https:' ? '443' : '80');
+    if (newPort && newPort !== curPort) {
+      const base = location.protocol + '//' + location.hostname + ':' + newPort;
+      msg.textContent = 'restarting on port ' + newPort + '…';
+      const t1 = Date.now();
+      while (Date.now() - t1 < 120000) {
+        await sleep(2000);
+        try { const h = await fetch(base + '/admin/health'); if (h.status === 200) { location.href = base + '/dashboard'; return; } } catch (e) { }
+      }
+      msg.className = 'note errmsg'; msg.textContent = 'The server did not answer on port ' + newPort + ' yet. Try ' + base + '/dashboard in a moment.';
+      btn.disabled = false; return;
+    }
+    // /admin/health answers 200 only once the model is ready. The old process may still answer for a moment, so a
+    // 200 counts only after the server was unreachable or the model's ready time changed.
+    const t0 = Date.now(); let down = false, back = false;
+    await sleep(1500);
+    while (Date.now() - t0 < 120000) {
+      try {
+        const h = await getJSON('/admin/health');
+        const fresh = down || (h.data && h.data.ready_since !== before);
+        if (fresh && !back) { back = true; msg.textContent = 'server is back, loading the model…'; loadSettings(); loadStatus(); }
+        if (h.status === 200 && fresh) break;
+      } catch (e) { down = true; }
+      await sleep(2000);
+    }
+    btn.disabled = false; msg.textContent = '';
+    await loadSettings(); loadStatus(); loadModelTable(); if (CX) loadConnect();
+    setMsg(back ? 'Server restarted; new settings are active.' : 'Restart requested, but the server could not be confirmed as back yet. Reload the page in a moment.', back);
+  }
+  const setBox = $('#setBox');
+  function openSettings(key) {
+    const go = () => {
+      if (key) {
+        const row = document.querySelector('#setList .srow[data-key="' + key + '"]');
+        if (row) { if (row.hidden) { $('#setAdv').checked = true; filterSettings(); } row.scrollIntoView({ behavior: 'smooth', block: 'center' }); row.classList.add('flash'); setTimeout(() => row.classList.remove('flash'), 1600); const i = row.querySelector('input, select, textarea'); if (i && !i.disabled) i.focus({ preventScroll: true }); return; }
+      }
+      setBox.scrollIntoView({ behavior: 'smooth', block: 'start' }); $('#setSum').focus({ preventScroll: true });
+    };
+    if (!setBox.open) { setBox.open = true; (SET ? Promise.resolve() : loadSettings()).then(go); } else go();
+  }
+  setBox.addEventListener('toggle', () => { if (setBox.open && !SET) loadSettings(); });
+  $('#settingsBtn').addEventListener('click', () => openSettings());
+  $('#setSave').addEventListener('click', saveSettings);
+  $('#setDiscard').addEventListener('click', () => { if (SET) { renderSettings(); setMsg(''); } });
+  $('#setRestartBtn').addEventListener('click', restartServer);
+  try { $('#setAdv').checked = store('setAdv') === '1'; } catch (e) { }
+  $('#setAdv').addEventListener('change', () => { store('setAdv', $('#setAdv').checked ? '1' : '0'); filterSettings(); });
+  $('#setQ').addEventListener('input', filterSettings);
+
+  // ---------------------------------------------------------------- all-time range extras
+  function renderRangeInfo(st) {
+    const since = RANGE === 'all' && st.all_time && st.all_time.since;
+    const rs = $('#rangeSince'); rs.textContent = since ? 'since ' + fmtDay(new Date(since * 1000), true) : '';
+    if (since) rs.title = 'First request: ' + new Date(since * 1000).toLocaleString();
+    const days = st.sample_retention_days || 35;
+    document.querySelectorAll('.retnote').forEach(n => { n.textContent = RANGE === 'all' ? ` · health history kept ${days} days` + (st.samples_since ? ' (since ' + fmtDay(new Date(st.samples_since * 1000), true) + ')' : '') : ''; });
+  }
+
+  // ---------------------------------------------------------------- polling
+  const banner = $('#banner'), bannerMsgs = {};
+  function showBanner(text, kind) {  // one message per source, so recovery of one doesn't hide the other
+    bannerMsgs[kind || 'status'] = text || '';
+    const all = Object.keys(bannerMsgs).map(k => bannerMsgs[k]).filter(Boolean).join(' ');
+    banner.textContent = all; banner.classList.toggle('show', !!all);
+  }
+  function safe(name, fn) { try { fn(); return true; } catch (e) { console.error('dashboard: ' + name + ' failed', e); return false; } }
+  async function loadStatus() {
+    try { const r = await getJSON('/admin/status'); if (!r.ok) throw new Error('HTTP ' + r.status); STATUS = r.data; showBanner('', 'status'); safe('status', () => { renderState(STATUS); renderCapacity(STATUS); }); }
+    catch (e) { showBanner('Cannot reach the proxy (' + e.message + '). Showing the last known data.', 'status'); }
+  }
+  let lastStatsAt = 0;
+  async function loadStats() {
+    try {
+      const r = await getJSON('/api/stats?range=' + RANGE); if (!r.ok) throw new Error('HTTP ' + r.status);
+      STATS = r.data; lastStatsAt = Date.now(); safe('range info', () => renderRangeInfo(STATS));
+      const ok = [safe('tiles', () => renderTiles(STATS)), safe('charts', () => renderCharts(STATS)), safe('recent', () => renderRecent(STATS)),
+                  safe('events', () => renderEvents(STATS)), safe('models', () => renderModelsUsage(STATS)), safe('clients', () => renderClients(STATS)),
+                  safe('status', () => { if (STATUS) { renderState(STATUS); renderCapacity(STATUS); } })];
+      showBanner(ok.every(Boolean) ? '' : 'Part of the dashboard could not be drawn (details in the browser console).', 'stats');
+    } catch (e) { showBanner('Could not load statistics (' + e.message + ').', 'stats'); }
+    document.querySelectorAll('.chartbox').forEach(b => b.classList.remove('loading'));
+  }
+  setInterval(() => { $('#updated').textContent = lastStatsAt ? 'Updated ' + ago(lastStatsAt / 1000) : 'loading…'; }, 5000);
+  setInterval(loadStatus, 5000);
+  setInterval(loadStats, 30000);
+  loadStatus().then(loadStats).then(() => { $('#updated').textContent = 'Updated just now'; });
+  loadModels(); loadModelTable().then(loadRecommended);
+})();
+</script>
+</body>
+</html>

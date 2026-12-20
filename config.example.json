@@ -1,0 +1,23 @@
+{
+  "name": "",
+  "default_model": "mlx-community/Qwen3-8B-4bit",
+  "listen_host": "127.0.0.1",
+  "listen_port": 8080,
+  "model_aliases": {
+    "qwen": "mlx-community/Qwen3-8B-4bit"
+  },
+  "presets": {
+    "coder": {
+      "description": "Focused coding help: low temperature, no thinking",
+      "temperature": 0.2,
+      "thinking": false,
+      "system_prompt": "You are a senior software engineer. Answer with working code first, then a short explanation."
+    },
+    "deep": {
+      "description": "Harder questions: thinking on, longer replies",
+      "thinking": true,
+      "max_tokens": 16384
+    }
+  },
+  "api_keys": {}
+}

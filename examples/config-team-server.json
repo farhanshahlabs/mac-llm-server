@@ -1,0 +1,11 @@
+{
+  "_about": "Sharing one Mac with a team: open to the network, one API key per person or bot, a rate limit for automation. Replace the keys (e.g. openssl rand -hex 24).",
+  "listen_host": "0.0.0.0",
+  "api_keys": {
+    "REPLACE-with-a-long-random-key-1": "alice",
+    "REPLACE-with-a-long-random-key-2": "bob",
+    "REPLACE-with-a-long-random-key-3": {"label": "nightly-agent", "rpm": 30}
+  },
+  "max_concurrent": 2,
+  "reject_when_busy": 1
+}
