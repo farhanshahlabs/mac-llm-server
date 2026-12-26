@@ -789,6 +789,40 @@ class TestReasoningLevels(ProxyCase):
         self.assertIs(off["enable_thinking"], False)
         ids = {m["id"]: m for m in json.loads(self.req("GET", "/v1/models")[1])["data"]}
         self.assertEqual(ids["fake/model"]["reasoning_efforts"], ["xhigh", "medium", "low"])
+        # The same levels in the shapes other clients read (OpenRouter, Ollama / LM Studio)
+        self.assertEqual(ids["fake/model"]["reasoning"]["supported_efforts"], ["xhigh", "medium", "low"])
+        self.assertEqual(ids["fake/model"]["reasoning"]["default_effort"], "xhigh")
+        self.assertIn("reasoning", ids["fake/model"]["supported_parameters"])
+        self.assertIn("thinking", ids["fake/model"]["capabilities"])
+        status, one = self.req("GET", "/v1/models/fake/model")
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(one)["reasoning"]["supported_efforts"], ["xhigh", "medium", "low"])
+        self.assertEqual(self.req("GET", "/v1/models/no/such")[0], 404)
+
+    def test_a_new_template_brings_its_own_levels(self):
+        # Another model (or a new download) with other levels is picked up without a restart.
+        self.start()
+        snap = os.path.join(self.env["HF_HOME"], "hub", "models--fake--model", "snapshots", "x")
+        with open(os.path.join(snap, "chat_template.jinja"), "w") as f:
+            f.write("{%- if reasoning_effort not in ('high', 'low', 'off') %}x{% endif %}")
+        later = time.time() + 5
+        os.utime(os.path.join(snap, "chat_template.jinja"), (later, later))
+        ids = {m["id"]: m for m in json.loads(self.req("GET", "/v1/models")[1])["data"]}
+        self.assertEqual(ids["fake/model"]["reasoning"]["supported_efforts"], ["high", "low", "none"])
+        self.assertEqual(self.send(reasoning_effort="xhigh")["reasoning_effort"], "high")
+
+    def test_a_level_turns_thinking_on(self):
+        # "low" + enable_thinking=false makes templates like Qwen4's fail the request: the level wins.
+        self.start()
+        got = self.send(reasoning_effort="low", enable_thinking=False, chat_template_kwargs={"enable_thinking": False})
+        self.assertEqual(got["reasoning_effort"], "low")
+        self.assertIs(got["enable_thinking"], True)
+        self.assertIs(got["chat_template_kwargs"]["enable_thinking"], True)
+        # the dashboard's recent requests say which level each request ran with
+        recent = json.loads(self.req("GET", "/api/stats")[1])["recent"]
+        self.assertEqual(recent[0]["thinking"], "low")
+        self.send()
+        self.assertEqual(json.loads(self.req("GET", "/api/stats")[1])["recent"][0]["thinking"], "xhigh (default)")
 
 
 class TestReplyBudget(ProxyCase):

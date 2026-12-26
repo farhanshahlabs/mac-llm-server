@@ -180,7 +180,7 @@
   <a class="btn" href="/dashboard">Dashboard</a>
   <button id="themeBtn" aria-label="Theme">Theme: auto</button>
   <div class="opts" style="flex-basis:100%">
-    <label><input type="checkbox" id="think" checked> Thinking</label>
+    <label id="thinkLbl" title="How much the model thinks before it answers (the levels this model offers)">Thinking <select id="think" aria-label="Thinking level"></select></label>
     <label>Max reply tokens <input type="number" id="maxTok" min="16" step="256" value="4096"></label>
     <label>Temperature <input type="number" id="temp" min="0" max="2" step="0.1" placeholder="model's"></label>
     <button type="button" id="sysBtn" aria-expanded="false" aria-controls="sysRow">System prompt</button>
@@ -269,10 +269,10 @@
       MODELS = m.models.filter(x => (x.downloaded || x.loaded) && x.enabled).map(x => ({ id: x.id, group: 'local', vision: x.vision, isDefault: x.default, loaded: x.loaded, size: x.size_bytes }));
       (v.data || []).forEach(x => {
         const have = MODELS.find(y => y.id === x.id);
-        if (have) { have.ctx = x.context_length; if (x.owned_by === 'local-companion') have.group = 'companion'; return; }
-        if (x.owned_by === 'remote') MODELS.push({ id: x.id, group: 'remote', vision: false, remote: true, ctx: x.context_length });
-        else if (x.owned_by === 'local-companion') MODELS.push({ id: x.id, group: 'companion', vision: false, ctx: x.context_length });
-        else if (x.owned_by === 'preset') { const base = m.models.find(y => y.id === x.preset_of) || {}; MODELS.push({ id: x.id, group: 'preset', of: x.preset_of, desc: x.description, vision: !!base.vision, ctx: x.context_length }); }
+        if (have) { have.ctx = x.context_length; have.reasoning = x.reasoning; if (x.owned_by === 'local-companion') have.group = 'companion'; return; }
+        if (x.owned_by === 'remote') MODELS.push({ id: x.id, group: 'remote', vision: false, remote: true, ctx: x.context_length, reasoning: x.reasoning });
+        else if (x.owned_by === 'local-companion') MODELS.push({ id: x.id, group: 'companion', vision: false, ctx: x.context_length, reasoning: x.reasoning });
+        else if (x.owned_by === 'preset') { const base = m.models.find(y => y.id === x.preset_of) || {}; MODELS.push({ id: x.id, group: 'preset', of: x.preset_of, desc: x.description, vision: !!base.vision, ctx: x.context_length, reasoning: x.reasoning }); }
       });
       const keep = sel.value || chat.model || store('chatModel');
       sel.textContent = '';
@@ -295,6 +295,7 @@
   function showModelState() {
     const m = current(), tag = $('#modelTag'), st = $('#loadState'), target = m.of || m.id;
     tag.hidden = !m.id; tag.textContent = m.vision ? 'sees images' : 'text only';
+    fillThink();
     if (!STATUS || m.remote || m.group === 'companion') { st.textContent = ''; return; }
     const loaded = STATUS.current_model === target && STATUS.state === 'ready';
     st.textContent = loaded ? '● loaded' + (STATUS.backend === 'vlm' ? ' with image support' : '')
@@ -307,9 +308,36 @@
 
   // ---------------------------------------------------------------- options
   const think = $('#think'), maxTok = $('#maxTok'), temp = $('#temp'), sysBtn = $('#sysBtn'), sysRow = $('#sysRow'), sysIn = $('#sys');
-  if (store('chatThink') === '0') think.checked = false;
   if (store('chatMaxTok')) maxTok.value = store('chatMaxTok');
-  think.addEventListener('change', () => store('chatThink', think.checked ? '1' : '0'));
+  // Thinking levels come from the model's entry in /v1/models ("reasoning": {supported_efforts, default_effort}).
+  // "none" = thinking off. A model with only on/off shows "on" / "off".
+  let thinkFor = null;
+  function fillThink() {
+    const r = current().reasoning, lbl = $('#thinkLbl'), want = store('chatThink');
+    lbl.hidden = !r;
+    const levels = r ? r.supported_efforts || [] : [], key = current().id + '|' + levels.join(',');
+    if (key === thinkFor) return;  // the status refresh (every 5 s) must not reset an open picker
+    thinkFor = key; think.textContent = '';
+    if (!r) return;
+    const dflt = r.default_effort;
+    const onOff = levels.filter(x => x !== 'none').length <= 1;
+    levels.forEach(v => {
+      const label = v === 'none' ? 'off' : onOff ? 'on' : v + (v === dflt ? ' (default)' : '');
+      const o = el('option', null, label); o.value = v; think.appendChild(o);
+    });
+    // saved choice if this model has it ("0"/"1" from the old on/off checkbox), else the model's default
+    const saved = want === '0' ? 'none' : want === '1' ? dflt : want;
+    think.value = levels.includes(saved) ? saved : (dflt && levels.includes(dflt) ? dflt : levels[0]);
+  }
+  think.addEventListener('change', () => store('chatThink', think.value));
+  function thinkingFields() {
+    const r = current().reasoning, v = think.value;
+    if (!r || !v) return {};
+    if (v === 'none') return { chat_template_kwargs: { enable_thinking: false }, enable_thinking: false };
+    // a level alone: sending enable_thinking too can clash with the template (the server fixes that, but keep it clean)
+    const levels = r.supported_efforts || [];
+    return levels.filter(x => x !== 'none').length > 1 ? { reasoning_effort: v } : { chat_template_kwargs: { enable_thinking: true }, enable_thinking: true };
+  }
   maxTok.addEventListener('change', () => store('chatMaxTok', maxTok.value));
   function syncSys() { sysIn.value = chat.system || ''; sysBtn.textContent = 'System prompt' + ((chat.system || '').trim() ? ' (set)' : ''); }
   sysBtn.addEventListener('click', () => { sysRow.hidden = !sysRow.hidden; sysBtn.setAttribute('aria-expanded', String(!sysRow.hidden)); if (!sysRow.hidden) sysIn.focus(); });
@@ -721,7 +749,7 @@
 
     const messages = ((c.system || '').trim() ? [{ role: 'system', content: c.system.trim() }] : []).concat(c.messages.map(toApi));
     const body = { model, messages, stream: true, stream_options: { include_usage: true }, max_tokens: Number(maxTok.value) || 4096,
-                   chat_template_kwargs: { enable_thinking: think.checked }, enable_thinking: think.checked };
+                   ...thinkingFields() };
     if (temp.value !== '') body.temperature = Number(temp.value);
     const t0 = performance.now(); let tFirst = null, tThinkEnd = null, answer = '', reasoning = '', usage = null, chunks = 0, inThink = false, err = null, held = '';
 

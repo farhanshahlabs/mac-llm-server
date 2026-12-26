@@ -19,6 +19,24 @@ anything else (e.g. OpenCode's `high`). The server reads which levels each model
 request onto the nearest one (`high` → `xhigh`, `minimal` → `low`, `none` → thinking off), says so in an
 `X-LocalLLM-Note` header, and lists the levels as `reasoning_efforts` in `/v1/models` and `/admin/info`.
 
+So that apps can show a level picker, each model in `/v1/models` (and `GET /v1/models/{id}`) also has:
+
+```json
+"reasoning": {"supported_efforts": ["xhigh", "high", "low", "none"], "default_effort": "high",
+              "default_enabled": true, "mandatory": false},
+"supported_parameters": ["reasoning", "reasoning_effort", "include_reasoning", "max_tokens", "..."],
+"capabilities": ["completion", "vision", "thinking"]
+```
+
+`none` means thinking off. A model with only an on/off switch lists `["high", "none"]`. Send the level as
+`reasoning_effort`, `reasoning: {"effort": ...}` or `chat_template_kwargs.reasoning_effort`. A level also turns
+thinking on, even if the request says `enable_thinking: false`.
+
+Nothing here is set per model: the levels are read from the chat template of whatever model is installed (a new
+download or a changed template is read again on the next request). A template that uses `reasoning_effort` without a
+fixed list (gpt-oss) is shown as `high`, `medium`, `low`; a template with only `enable_thinking` as on / off. The
+dashboard's "Recent requests" shows the level each request ran with.
+
 **One fast reply, or several at once.** The drafter doubles the speed of *one* reply, but speculative decoding
 doesn't batch, so such a model serves one request at a time and everyone else waits (in this server's line, or
 in LocalLLMProxy's). Without the drafter the same model serves `max_concurrent` (2) requests side by side, each
