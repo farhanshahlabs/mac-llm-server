@@ -1,5 +1,20 @@
 # Changelog
 
+## 1.4.1 (2026-12)
+
+- **Thinking levels for apps.** `/v1/models` now lists each model's thinking levels in the field names apps read:
+  `reasoning` (`supported_efforts`, `default_effort`, like OpenRouter), `supported_parameters` and `capabilities`
+  (`thinking`, `vision`, like Ollama / LM Studio), next to the existing `reasoning_efforts`. "Thinking off" is listed
+  as `none`. Models with only an on/off switch list `high` and `none`. New: `GET /v1/models/{id}`.
+- **A level always turns thinking on.** `reasoning_effort: low` together with `enable_thinking: false` made Qwen4's
+  template fail (an empty reply). The level now wins.
+- **Chat page:** the Thinking checkbox is now a level picker with the levels of the selected model.
+- **Dashboard:** "Recent requests" shows the thinking level each request ran with (grey = the model's default,
+  because the request named none).
+- Levels always come from the installed model's own chat template, so another model brings its own levels without
+  any setting. A new download or template change is picked up without a restart. Templates that take any level
+  without listing them (gpt-oss) are offered high / medium / low.
+
 ## 1.4.0 (2026-12)
 
 - **Performance modes** on the dashboard: Max, Balanced (~60% speed), Power save (background priority, ~40%) and

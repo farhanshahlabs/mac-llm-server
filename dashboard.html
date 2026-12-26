@@ -794,11 +794,16 @@
     const box = $('#recent'); box.textContent = '';
     if (!st.recent.length) { box.appendChild(el('div', 'empty', 'No requests yet.')); return; }
     const t = el('table'), hr = el('tr');
-    [['Time', ''], ['Model', ''], ['Status', ''], ['From', ''], ['Prompt', 'r'], ['Reply', 'r'], ['First token', 'r'], ['Read t/s', 'r'], ['Write t/s', 'r'], ['Total', 'r'], ['Queued', 'r']].forEach(([h, c]) => hr.appendChild(el('th', c, h)));
+    [['Time', ''], ['Model', ''], ['Thinking', ''], ['Status', ''], ['From', ''], ['Prompt', 'r'], ['Reply', 'r'], ['First token', 'r'], ['Read t/s', 'r'], ['Write t/s', 'r'], ['Total', 'r'], ['Queued', 'r']].forEach(([h, c]) => hr.appendChild(el('th', c, h)));
     const th = el('thead'); th.appendChild(hr); t.appendChild(th); const tb = el('tbody');
     st.recent.forEach(r => {
       const tr = el('tr'); tr.appendChild(el('td', 'num', fmtTime(r.ts, !isToday(r.ts))));
       const m = el('td', 'trunc', (r.model || '').split('/').pop()); m.title = r.model || ''; tr.appendChild(m);
+      // thinking level the request ran with; "(default)" = the client named none, so the model's own default
+      const tk = el('td', null, r.thinking ? r.thinking.replace(' (default)', '') : '–');
+      if (r.thinking && r.thinking.endsWith('(default)')) { tk.classList.add('muted'); tk.title = 'The request named no level: the model\'s default'; }
+      else if (r.thinking) tk.title = 'Thinking level the request asked for';
+      tr.appendChild(tk);
       const [cls, g, lab] = STAT[r.status] || STAT.error; const s = el('td'); const b = el('span', 'badge'); const ico = el('span', 'ico ' + cls, g); ico.setAttribute('aria-hidden', 'true'); b.appendChild(ico); b.appendChild(el('span', null, lab));
       if (r.stream) b.appendChild(el('span', 'tag', 'stream')); if (r.attempts > 1) b.appendChild(el('span', 'tag', 'retried ×' + (r.attempts - 1)));
       if (r.images) b.appendChild(el('span', 'tag', '🖼 ' + r.images)); if (r.backend === 'vlm') b.appendChild(el('span', 'tag', 'vision'));

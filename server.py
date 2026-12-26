@@ -56,7 +56,7 @@ import time
 import urllib.request
 import urllib.error
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import urlparse, parse_qs
+from urllib.parse import urlparse, parse_qs, unquote
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import mlx_profile  # noqa: E402  (hardware/model-aware limits + crash-adaptive state)
@@ -251,7 +251,7 @@ def _dir_size(path):
 
 UPSTREAM_HOST = "127.0.0.1"
 UPSTREAM_PORT = _env("UPSTREAM_PORT", 8090, int)
-VERSION = "1.4.0"
+VERSION = "1.4.1"
 MACHINE_NAME = _env("NAME", socket.gethostname().split(".")[0])  # shown on the dashboard and to LocalLLMProxy
 MAX_GPU_GIB = _env("MAX_GPU_GIB", 0, float)  # cap on memory the model may use (0 = MLX's own limit, ~75% of RAM)
 UPSTREAM = f"http://{UPSTREAM_HOST}:{UPSTREAM_PORT}"
@@ -1083,13 +1083,27 @@ class ModelManager:
         return None if self.parallel else self.configured_drafter(model)
 
     def reasoning_efforts(self, model):
-        """Reasoning levels the model's chat template accepts (None = any / not used), cached per model."""
+        """Reasoning levels the model's chat template accepts (None = any / not used)."""
+        return self.thinking_info(model)["efforts"]
+
+    def thinking_info(self, model):
+        """What the model's chat template offers for thinking (reasoning.describe). Read from the template of
+        whatever model is installed, so a new model (or a new download of one) brings its own levels; cached
+        per snapshot folder and template file time."""
         model = resolve_model(model)
-        cache = self.__dict__.setdefault("_effort_cache", {})
-        if model not in cache:
-            snap = model if os.path.isdir(model) else model_catalog._snapshot(model)
-            cache[model] = reasoning.supported_from_template(reasoning.template_text(snap))
-        return cache[model]
+        snap = model if os.path.isdir(model) else model_catalog._snapshot(model)
+        stamp = None
+        for name in ("chat_template.jinja", "tokenizer_config.json"):
+            try:
+                stamp = os.path.getmtime(os.path.join(snap, name)) if snap else None
+                break
+            except OSError:
+                continue
+        key = (model, snap, stamp)
+        cache = self.__dict__.setdefault("_thinking_cache", {})
+        if key not in cache:
+            cache[key] = reasoning.describe(reasoning.template_text(snap))
+        return cache[key]
 
     def request_mode(self, mode):
         """Ask for "single" (drafter, one request at a time) or "parallel" (no drafter, MAX_CONCURRENT at once).
@@ -2051,11 +2065,11 @@ class ProxyHandler(BaseHTTPRequestHandler):
         seen = set()
         loaded = manager.status()["current_model"]
         default = catalog.default()
+        vision = {m["id"]: m["vision"] for m in catalog.list()}
         def entry(mid, target):
             e = {"id": mid, "object": "model", "owned_by": "local"}
-            efforts = manager.reasoning_efforts(target)
-            if efforts:
-                e["reasoning_efforts"] = efforts  # the levels this model accepts (others are mapped onto them)
+            # Thinking levels (and vision) in the field names clients look for, so apps can offer a level picker
+            e.update(reasoning.model_fields(manager.thinking_info(target), vision.get(resolve_model(target))))
             ctx = manager.context_length(target)
             if ctx:
                 # Field names used by vLLM, llama.cpp, LM Studio and OpenRouter-style clients to size their
@@ -2130,6 +2144,15 @@ class ProxyHandler(BaseHTTPRequestHandler):
         if self.path in ("/v1/models", "/models"):
             self._json(200, self._models_list())
             return
+        if route.startswith(("/v1/models/", "/models/")):
+            # One model (OpenAI's GET /v1/models/{id}); ids may contain "/" (mlx-community/...).
+            mid = unquote(route.split("/models/", 1)[1])
+            found = next((e for e in self._models_list()["data"] if e["id"] == mid), None)
+            if found:
+                self._json(200, found)
+            else:
+                self._error(404, f"The model '{mid}' does not exist", "invalid_request_error", code="model_not_found")
+            return
         if self.path == "/admin/settings":
             self._json(200, settings_view(editable=self._is_local()))
             return
@@ -2171,7 +2194,9 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 "models": [{"id": m["id"], "vision": m["vision"], "size_bytes": m["size_bytes"],
                             "default": m["default"], "aliases": m["aliases"],
                             "resident": m["id"] in companions.items,
-                            "reasoning_efforts": manager.reasoning_efforts(m["id"])}
+                            "reasoning_efforts": manager.reasoning_efforts(m["id"]),
+                            **{k: v for k, v in reasoning.model_fields(manager.thinking_info(m["id"])).items()
+                               if k in ("reasoning", "supported_parameters")}}
                            for m in catalog.list() if m["downloaded"] and m["enabled"]
                            and m["id"] not in companions.items]
                           + [{"id": c, "vision": False, "size_bytes": None, "default": False, "aliases": [],
@@ -2679,7 +2704,8 @@ class ProxyHandler(BaseHTTPRequestHandler):
             store.log_request(rec["model"], rec["prompt"], rec["completion"], self._latency_ms(), rec["queue_ms"],
                               rec["status"], max(rec["attempts"], 1), rec["stream"], rec["estimated"],
                               ttft_ms=rec.get("ttft_ms"), gen_ms=rec.get("gen_ms"), cached_tokens=rec.get("cached"),
-                              images=rec.get("images", 0), backend=rec.get("backend"), client=rec.get("client"))
+                              images=rec.get("images", 0), backend=rec.get("backend"), client=rec.get("client"),
+                              thinking=rec.get("thinking"))
 
     def _latency_ms(self):
         return int((time.time() - self._t0) * 1000)
@@ -2928,6 +2954,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
             note = reasoning.normalize(body_json, manager.reasoning_efforts(requested_model))
             if note:
                 self._extra_headers["X-LocalLLM-Note"] = note
+            rec["thinking"] = reasoning.effective(body_json, manager.thinking_info(requested_model))
             payload = json.dumps(body_json).encode()
 
         reserved = None

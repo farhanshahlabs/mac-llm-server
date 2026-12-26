@@ -30,10 +30,11 @@ _REQUEST_COLUMNS = {  # added after the first release; migrated in place
     "images": "INTEGER DEFAULT 0",
     "backend": "TEXT",             # lm (mlx_lm.server) | vlm (mlx_vlm.server) | remote
     "client": "TEXT",              # IP address of the caller
+    "thinking": "TEXT",            # thinking level the request ran with: low / off / high (default) ...
 }
 _COLS = ("ts, model, prompt_tokens, completion_tokens, latency_ms, COALESCE(queue_ms,0) queue_ms,"
          " COALESCE(status,'ok') status, COALESCE(attempts,1) attempts, COALESCE(stream,0) stream,"
-         " COALESCE(estimated,0) estimated, ttft_ms, gen_ms, cached_tokens, COALESCE(images,0) images, backend, client")
+         " COALESCE(estimated,0) estimated, ttft_ms, gen_ms, cached_tokens, COALESCE(images,0) images, backend, client, thinking")
 
 
 def percentile(values, p):
@@ -110,15 +111,15 @@ class UsageStore:
 
     def log_request(self, model, prompt_tokens=0, completion_tokens=0, latency_ms=0, queue_ms=0,
                     status="ok", attempts=1, stream=False, estimated=False, ts=None, ttft_ms=None, gen_ms=None,
-                    cached_tokens=None, images=0, backend=None, client=None):
+                    cached_tokens=None, images=0, backend=None, client=None, thinking=None):
         self._write(
             "INSERT INTO requests (ts, model, prompt_tokens, completion_tokens, total_tokens, latency_ms,"
-            " queue_ms, status, attempts, stream, estimated, ttft_ms, gen_ms, cached_tokens, images, backend, client)"
-            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " queue_ms, status, attempts, stream, estimated, ttft_ms, gen_ms, cached_tokens, images, backend, client,"
+            " thinking) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (int(ts or time.time()), model, int(prompt_tokens or 0), int(completion_tokens or 0),
              int(prompt_tokens or 0) + int(completion_tokens or 0), int(latency_ms or 0), int(queue_ms or 0),
              status, int(attempts or 1), int(bool(stream)), int(bool(estimated)), ttft_ms, gen_ms,
-             cached_tokens, int(images or 0), backend, client))
+             cached_tokens, int(images or 0), backend, client, thinking))
 
     def log_event(self, kind, text, ts=None):
         self._write("INSERT INTO events (ts, kind, text) VALUES (?,?,?)", (int(ts or time.time()), kind, (text or "")[:500]))
@@ -351,7 +352,7 @@ class UsageStore:
                 "tps": _r(r["completion_tokens"] / ((r["latency_ms"] - r["queue_ms"]) / 1000.0), 1)
                 if r["status"] == "ok" and r["completion_tokens"] and r["latency_ms"] - r["queue_ms"] > 0 else None,
                 "ttft_ms": r["ttft_ms"], "cached": r["cached_tokens"], "images": r["images"],
-                "backend": r["backend"], "client": r["client"],
+                "backend": r["backend"], "client": r["client"], "thinking": r["thinking"],
                 "prefill_tps": _r(_speeds(r)[0], 0) if r["status"] == "ok" else None,
                 "decode_tps": _r(_speeds(r)[1], 1) if r["status"] == "ok" else None,
             } for r in recent],
