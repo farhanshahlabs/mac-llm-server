@@ -3,14 +3,19 @@
 Run:  /usr/bin/python3 -m unittest discover -s tests -v     (from the LocalLLMServer folder)
 Uses the same Python the launchd job uses, so 3.9 compatibility is exercised."""
 import http.client
+import http.server
+import io
 import json
 import os
+import re
+import shutil
 import signal
 import socket
 import subprocess
 import sys
 import tempfile
 import threading
+import zipfile
 import time
 import unittest
 
@@ -21,6 +26,8 @@ FAKE_VLM = os.path.join(HERE, "fake_vlm_server.py")
 PY = "/usr/bin/python3" if os.path.exists("/usr/bin/python3") else sys.executable
 os.chmod(FAKE, 0o755)  # the proxy executes it directly, like the real mlx_lm.server
 os.chmod(FAKE_VLM, 0o755)
+FAKE_UV = os.path.join(HERE, "fake_uv.py")
+os.chmod(FAKE_UV, 0o755)
 GiB = 1024 ** 3
 PROFILE ={"hw": {"total_ram": 32 * GiB, "gpu_limit": 25 * GiB},
            "model": {"weights_bytes": 15 * GiB, "kv_bytes_per_token": 65536, "max_context": 262144}}
@@ -57,12 +64,13 @@ class ProxyCase(unittest.TestCase):
             "LLM_SERVER_CANARY_INTERVAL": "3600", "LLM_SERVER_RECOVERY_WAIT": "40", "LLM_SERVER_LOAD_TIMEOUT": "40",
             "LLM_SERVER_MAX_ATTEMPTS": "4", "PYTHONUNBUFFERED": "1",
             "LLM_SERVER_REJECT_WHEN_BUSY": "0", "LLM_SERVER_CACHE_IDLE_RESTART": "0",
-            "LLM_SERVER_REQUIRE_DOWNLOADED": "0"})  # fake model names aren't in the HF cache
+            "LLM_SERVER_REQUIRE_DOWNLOADED": "0",  # fake model names aren't in the HF cache
+            "LLM_SERVER_RUNTIME_UPDATES": "off"})  # never ask PyPI during tests
         self.env.update(self.extra_env)
         self.proxy = None
 
     def start(self, wait_ready=True):
-        self.proxy = subprocess.Popen([PY, os.path.join(ROOT, "server.py")], env=self.env,
+        self.proxy = subprocess.Popen([PY, os.path.join(getattr(self, "root", ROOT), "server.py")], env=self.env,
                                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
         if wait_ready:
             self.wait_ready()
@@ -927,6 +935,76 @@ class TestContextOverflow(ProxyCase):
         self.assertIn("maximum context length", err["message"])
 
 
+    def test_gpu_out_of_memory_restarts_the_model_then_compacts_and_retries(self):
+        self.env["FAKE_VLM_MAX_PROMPT_CHARS"] = "60000"
+        self.env["FAKE_VLM_METAL_OOM"] = "1"
+        self.env["LLM_SERVER_COMPACT_FOR_CACHE"] = "0"
+        self.start()
+        msgs = long_agent_conversation(40)
+        status, data, headers = self.post({"model": "fake/model", "messages": msgs})
+        self.assertEqual(status, 200, data)                 # not a 500: shortened and answered
+        self.assertNotIn(b"METAL", data)
+        self.assertIn("X-Context-Compacted", headers)
+        self.assertLess(self.prompts()[-1], 60000)
+        self.assertEqual(len(self.args_lines()), 2)         # a fresh model server before the retry
+        limit = self.limit()
+        self.assertLess(limit, len(json.dumps(msgs)) / 3.3)  # the lower limit survived that restart
+        events = " ".join(e.get("text") or "" for e in self.stats()["events"])
+        self.assertIn("GPU ran out of memory", events)
+        self.assertEqual(self.status()["restarts"], 0)       # not counted as a crash
+
+    def test_gpu_out_of_memory_without_auto_compact_is_a_context_length_error(self):
+        self.env["FAKE_VLM_MAX_PROMPT_CHARS"] = "60000"
+        self.env["FAKE_VLM_METAL_OOM"] = "1"
+        self.env["LLM_SERVER_AUTO_COMPACT"] = "0"
+        self.start()
+        status, data, _ = self.post({"model": "fake/model", "messages": long_agent_conversation(40)})
+        self.assertEqual(status, 400, data)
+        self.assertEqual(json.loads(data)["error"]["code"], "context_length_exceeded")
+        self.wait_for(lambda: self.status()["state"] == "ready", timeout=30, msg="model back after the restart")
+        status, data, _ = self.post({"model": "fake/model", "messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(status, 200, data)
+
+
+class TestModelsOnlyMlxVlmCanLoad(ProxyCase):
+    """A model whose architecture the installed mlx-lm lacks (e.g. qwen4_moe on mlx-lm 0.32) runs on mlx_vlm."""
+    extra_env = {"LLM_SERVER_VISION_SERVER_BIN": FAKE_VLM, "LLM_SERVER_VISION_IDLE_SECONDS": "1"}
+
+    def setUp(self):
+        super().setUp()
+        # A stand-in for mlx-lm's Python: answers the architecture question like the real one would.
+        py = os.path.join(self.tmp.name, "mlx_python")
+        with open(py, "w") as f:
+            f.write("#!/bin/sh\necho '{\"types\": [\"llama\", \"qwen3_5\"], \"remap\": {\"mistral\": \"llama\"}}'\n")
+        os.chmod(py, 0o755)
+        self.env["LLM_SERVER_MLX_PYTHON"] = py
+
+    def model_dir(self, name, model_type):
+        d = os.path.join(self.tmp.name, name)
+        os.makedirs(d)
+        with open(os.path.join(d, "config.json"), "w") as f:
+            json.dump({"model_type": model_type}, f)
+        return d
+
+    def test_unknown_architecture_goes_to_mlx_vlm_and_stays_there(self):
+        d = self.model_dir("new-arch", "qwen4_moe")
+        self.env["LLM_SERVER_DEFAULT_MODEL"] = d
+        self.start()
+        self.assertEqual(self.status()["backend"], "vlm")
+        status, data = self.req("POST", "/v1/chat/completions", {"model": d, "messages": [{"role": "user", "content": "hi"}]})
+        self.assertEqual(status, 200, data)
+        self.assertTrue(json.loads(data)["choices"][0]["message"]["content"].startswith("vlm"))
+        time.sleep(3)  # past vision_idle_seconds: it must not be switched to mlx_lm, which can't load it
+        self.assertEqual(self.status()["backend"], "vlm")
+        self.assertEqual(len(self.args_lines()), 1)
+
+    def test_known_architecture_still_uses_mlx_lm(self):
+        d = self.model_dir("old-arch", "mistral")  # remapped to llama, which mlx-lm has
+        self.env["LLM_SERVER_DEFAULT_MODEL"] = d
+        self.start()
+        self.assertEqual(self.status()["backend"], "lm")
+
+
 class TestImagesWithoutVision(ProxyCase):
     def test_image_for_a_text_only_model_is_rejected_clearly(self):
         self.start()
@@ -1053,9 +1131,16 @@ class TestModelManagement(ProxyCase):
 
 
 class TestFailedStarts(ProxyCase):
-    server_bin = "/usr/bin/false"
+    def oom_server(self):
+        path = os.path.join(self.tmp.name, "oom_server")
+        with open(path, "w") as f:
+            f.write("#!/bin/sh\necho 'RuntimeError: [METAL] Command buffer execution failed: Insufficient Memory "
+                    "(00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory)' >&2\nexit 1\n")
+        os.chmod(path, 0o755)
+        return path
 
-    def test_repeated_failed_starts_back_off_and_reduce_limits(self):
+    def test_failed_starts_for_lack_of_memory_back_off_and_reduce_limits(self):
+        self.env["LLM_SERVER_SERVER_BIN"] = self.oom_server()
         self.start(wait_ready=False)
         adaptive = os.path.join(self.data_dir, "adaptive.json")
 
@@ -1068,6 +1153,19 @@ class TestFailedStarts(ProxyCase):
         self.assertEqual(self.status()["state"] in ("stopped", "starting"), True)
         # and the proxy itself is still up and answering with a clear error, not hanging
         self.assertEqual(self.req("GET", "/admin/health", timeout=5)[0], 503)
+
+    def test_failed_starts_for_other_reasons_keep_the_limits(self):
+        self.env["LLM_SERVER_SERVER_BIN"] = "/usr/bin/false"  # e.g. an option the model doesn't support
+        self.start(wait_ready=False)
+        def events():
+            try:
+                return " ".join(e.get("text") or "" for e in json.loads(self.req("GET", "/api/stats?range=24h")[1])["events"])
+            except OSError:
+                return ""  # not listening yet
+        self.wait_for(lambda: "not a memory problem" in events(), timeout=40, msg="a clear event")
+        adaptive = os.path.join(self.data_dir, "adaptive.json")
+        safety = json.load(open(adaptive))["safety"] if os.path.exists(adaptive) else 1.0
+        self.assertEqual(safety, 1.0)
 
 
 class TestCompanionModel(ProxyCase):
@@ -1189,3 +1287,326 @@ class TestTranslatorAsMainModel(ProxyCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestRuntimeUpdates(ProxyCase):
+    """mlx-lm / mlx-vlm updates: installed side by side, switched to, checked, rolled back when the check fails."""
+
+    def setUp(self):
+        super().setUp()
+        # A fake PyPI that knows one newer release of each package
+        class Pypi(http.server.BaseHTTPRequestHandler):
+            def log_message(self, *a):
+                pass
+
+            def do_GET(self):
+                body = json.dumps({"info": {"version": "9.9.9"}, "releases": {"9.9.9": [{}]}}).encode()
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+        self.pypi = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Pypi)
+        threading.Thread(target=self.pypi.serve_forever, daemon=True).start()
+        self.cfg_path = os.path.join(self.tmp.name, "config.json")
+        with open(self.cfg_path, "w") as f:  # the binaries come from config.json, which an update may change
+            json.dump({"server_bin": FAKE, "vision_server_bin": FAKE_VLM}, f)
+        del self.env["LLM_SERVER_SERVER_BIN"]
+        self.env.update({"LLM_SERVER_CONFIG": self.cfg_path, "LLM_SERVER_UV_BIN": FAKE_UV,
+                         "LLM_SERVER_PYPI_URL": f"http://127.0.0.1:{self.pypi.server_address[1]}/{{package}}/json",
+                         "LLM_SERVER_RUNTIME_VERIFY_SECONDS": "40"})
+        del self.env["LLM_SERVER_RUNTIME_UPDATES"]
+
+    def tearDown(self):
+        self.pypi.shutdown()
+        super().tearDown()
+
+    def runtime(self):
+        return json.loads(self.req("GET", "/admin/runtime", timeout=10)[1])
+
+    def config(self):
+        with open(self.cfg_path) as f:
+            return json.load(f)
+
+    def wait_for_history(self, timeout=90):
+        end = time.time() + timeout
+        while time.time() < end:
+            try:
+                rt = self.runtime()
+                if rt["history"] and not rt["running"] and not rt["pending"]:
+                    return rt
+            except (OSError, ValueError, http.client.HTTPException):
+                pass  # restarting
+            time.sleep(0.5)
+        self.fail("the update never finished")
+
+    def test_one_click_update_installs_side_by_side_switches_and_keeps_serving(self):
+        self.start()
+        rt = self.runtime()
+        self.assertEqual(rt["mode"], "notify")
+        status, data = self.req("POST", "/admin/runtime/check", {})
+        self.assertEqual(status, 200, data)
+        self.assertTrue(all(p["update"] and p["latest"] == "9.9.9" for p in json.loads(data)["packages"]))
+        status, data = self.req("POST", "/admin/runtime/update", {})
+        self.assertEqual(status, 200, data)
+        rt = self.wait_for_history()
+        self.assertEqual(rt["history"][0]["result"], "ok", rt)
+        self.assertEqual({p["name"]: p["version"] for p in rt["packages"]}, {"mlx-lm": "9.9.9", "mlx-vlm": "9.9.9"})
+        runtimes = os.path.join(self.data_dir, "runtimes")
+        self.assertEqual(self.config()["server_bin"], os.path.join(runtimes, "mlx-lm-9.9.9", "bin", "mlx_lm.server"))
+        self.wait_ready()
+        self.assertEqual(self.chat("hello")[1]["choices"][0]["message"]["content"], "ok")
+        # nothing new to do now
+        self.req("POST", "/admin/runtime/check", {})
+        self.assertFalse(any(p["update"] for p in self.runtime()["packages"]))
+
+    def test_update_that_breaks_the_model_is_rolled_back_by_itself(self):
+        self.env["FAKE_UV_BROKEN"] = "9.9.9"
+        self.start()
+        self.assertEqual(self.req("POST", "/admin/runtime/update", {})[0], 200)
+        rt = self.wait_for_history(timeout=120)
+        self.assertEqual(rt["history"][0]["result"], "rolled back", rt)
+        self.assertEqual(self.config()["server_bin"], FAKE)  # back to what config.json said before
+        self.assertIn("9.9.9", next(p for p in rt["packages"] if p["name"] == "mlx-lm")["failed"])
+        self.wait_ready(timeout=60)
+        self.assertEqual(self.chat("hello")[1]["choices"][0]["message"]["content"], "ok")
+
+    def test_failed_install_changes_nothing(self):
+        self.env["FAKE_UV_FAIL"] = "1"
+        self.start()
+        self.assertEqual(self.req("POST", "/admin/runtime/update", {})[0], 200)
+        rt = self.wait_for_history()
+        self.assertEqual(rt["history"][0]["result"], "failed")
+        self.assertEqual(self.config(), {"server_bin": FAKE, "vision_server_bin": FAKE_VLM})
+        self.assertEqual(self.chat("hello")[1]["choices"][0]["message"]["content"], "ok")
+
+    def test_mode_is_saved_and_applies_without_a_restart(self):
+        self.start()
+        status, data = self.req("POST", "/admin/runtime/mode", {"mode": "auto"})
+        self.assertEqual(status, 200, data)
+        self.assertEqual(self.runtime()["mode"], "auto")
+        self.assertEqual(self.config()["runtime_updates"], "auto")
+        settings = json.loads(self.req("GET", "/admin/settings")[1])
+        self.assertFalse(settings["restart_needed"])
+        self.assertEqual(self.req("POST", "/admin/runtime/mode", {"mode": "sometimes"})[0], 400)
+
+
+class TestUninstall(ProxyCase):
+    """The dashboard's Uninstall: in a fake home folder with a fake launchctl, so the real service is never touched."""
+
+    def setUp(self):
+        super().setUp()
+        t = self.tmp.name
+        fake_bin = os.path.join(t, "fakebin")
+        os.makedirs(fake_bin)
+        self.calls = os.path.join(t, "calls.txt")
+        with open(os.path.join(fake_bin, "launchctl"), "w") as f:
+            f.write(f'#!/bin/sh\necho "launchctl $*" >> "{self.calls}"\n')
+        os.chmod(os.path.join(fake_bin, "launchctl"), 0o755)
+        self.plist = os.path.join(t, "Library", "LaunchAgents", "com.localllm.test.plist")
+        os.makedirs(os.path.dirname(self.plist))
+        open(self.plist, "w").close()
+        self.env.update({"HOME": t, "PATH": fake_bin + ":" + self.env.get("PATH", "/usr/bin:/bin"),
+                         "LLM_SERVER_LAUNCHD_LABEL": "com.localllm.test", "HF_HOME": os.path.join(t, "hf")})
+
+    def test_needs_confirmation_then_removes_the_chosen_items_and_stops(self):
+        self.start()
+        items = {i["key"] for i in json.loads(self.req("GET", "/admin/uninstall")[1])["items"]}
+        self.assertEqual(items, {"service", "data", "logs", "models", "tools", "folder"})
+        self.assertEqual(self.req("POST", "/admin/uninstall", {"items": ["data"]})[0], 400)  # no confirmation
+        self.assertTrue(os.path.isdir(self.data_dir))
+        status, data = self.req("POST", "/admin/uninstall", {"items": ["data", "logs"], "confirm": "UNINSTALL"})
+        self.assertEqual(status, 200, data)
+        self.proxy.wait(timeout=30)  # the server stopped
+        end = time.time() + 20
+        while time.time() < end and os.path.exists(self.data_dir):
+            time.sleep(0.2)
+        self.assertFalse(os.path.exists(self.data_dir))
+        self.assertFalse(os.path.exists(self.plist))
+        self.assertIn("bootout gui/", open(self.calls).read())
+        self.assertTrue(os.path.exists(os.path.join(ROOT, "server.py")))  # the program folder was not chosen
+
+
+class TestServerUpdate(ProxyCase):
+    """Updating the server's own files from a .zip: works, keeps config.json, and a broken version is undone."""
+
+    def setUp(self):
+        super().setUp()
+        t = self.tmp.name
+        self.root = os.path.join(t, "app")  # an update rewrites the program folder: never the real one
+        shutil.copytree(ROOT, self.root, ignore=shutil.ignore_patterns("__pycache__", ".git", "*.pyc"))
+        with open(os.path.join(self.root, "config.json"), "w") as f:
+            json.dump({"name": "keep-me"}, f)
+        fake_bin = os.path.join(t, "fakebin")
+        os.makedirs(fake_bin)
+        with open(os.path.join(fake_bin, "launchctl"), "w") as f:
+            f.write("#!/bin/sh\nexit 1\n")  # "not loaded": the guard restarts the server itself
+        os.chmod(os.path.join(fake_bin, "launchctl"), 0o755)
+        self.env.update({"PATH": fake_bin + ":" + self.env.get("PATH", "/usr/bin:/bin"),
+                         "LLM_SERVER_CONFIG": os.path.join(self.root, "config.json"),
+                         "LLM_SERVER_LAUNCHD_LABEL": "com.localllm.test", "LLM_SERVER_RUNTIME_VERIFY_SECONDS": "8"})
+
+    def tearDown(self):
+        # a server the guard started again is not self.proxy: stop whatever listens on our port
+        out = subprocess.run(["lsof", "-t", f"-iTCP:{self.port}", "-sTCP:LISTEN"], capture_output=True, text=True).stdout
+        for pid in out.split():
+            try:
+                os.kill(int(pid), signal.SIGTERM)
+            except OSError:
+                pass
+        super().tearDown()
+
+    def make_zip(self, version, break_it=False):
+        src = os.path.join(self.tmp.name, "new", "LocalLLMServer-main")
+        shutil.copytree(self.root, src, ignore=shutil.ignore_patterns("__pycache__", "config.json"))
+        path = os.path.join(src, "server.py")
+        text = open(path).read()
+        text = re.sub(r'^VERSION = "[^"]+"', f'VERSION = "{version}"', text, flags=re.M)
+        if break_it:
+            text = text.replace('if __name__ == "__main__":', 'if __name__ == "__main__":\n    raise SystemExit("broken release")', 1)
+        with open(path, "w") as f:
+            f.write(text)
+        with open(os.path.join(src, "NEW_FILE.md"), "w") as f:
+            f.write("new")
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            for r, _d, files in os.walk(os.path.dirname(src)):
+                for name in files:
+                    full = os.path.join(r, name)
+                    z.write(full, os.path.relpath(full, os.path.dirname(src)))
+        return buf.getvalue()
+
+    def upload(self, data):
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=60)
+        conn.request("POST", "/admin/server/upload", body=data, headers={"Content-Type": "application/zip"})
+        r = conn.getresponse()
+        body = r.read()
+        conn.close()
+        return r.status, body
+
+    def info(self):
+        return json.loads(self.req("GET", "/admin/info", timeout=5)[1])
+
+    def wait_version(self, version, timeout=60):
+        end = time.time() + timeout
+        while time.time() < end:
+            try:
+                st = json.loads(self.req("GET", "/admin/server", timeout=5)[1])
+                if self.info()["version"] == version and not st["pending"] and not st["running"]:
+                    return st
+            except (OSError, ValueError, http.client.HTTPException):
+                pass
+            time.sleep(0.5)
+        self.fail(f"never came back as {version}")
+
+    def test_upload_updates_the_files_keeps_config_and_restarts(self):
+        self.start()
+        old = self.info()["version"]
+        status, data = self.upload(self.make_zip("9.9.9"))
+        self.assertEqual(status, 200, data)
+        st = self.wait_version("9.9.9")
+        self.assertEqual(st["history"][0]["result"], "ok", st)
+        self.assertEqual(st["history"][0]["versions"], [old, "9.9.9"])
+        self.assertEqual(json.load(open(os.path.join(self.root, "config.json"))), {"name": "keep-me"})
+        self.assertTrue(os.path.exists(os.path.join(self.root, "NEW_FILE.md")))
+        self.assertEqual(self.chat("hello")[1]["choices"][0]["message"]["content"], "ok")
+
+    def test_a_version_that_cannot_start_is_restored_by_the_guard(self):
+        self.start()
+        old = self.info()["version"]
+        status, data = self.upload(self.make_zip("9.9.9", break_it=True))
+        self.assertEqual(status, 200, data)
+        st = self.wait_version(old, timeout=90)
+        self.assertEqual(st["history"][0]["result"], "rolled back", st)
+        self.assertIn("9.9.9", st["failed"])
+        self.assertNotIn("broken release", open(os.path.join(self.root, "server.py")).read())
+        self.assertFalse(os.path.exists(os.path.join(self.root, "NEW_FILE.md")))
+
+    def test_not_a_zip_or_not_this_project_is_refused(self):
+        self.start()
+        self.assertEqual(self.upload(b"hello")[0], 400)
+        buf = io.BytesIO()
+        with zipfile.ZipFile(buf, "w") as z:
+            z.writestr("other/readme.txt", "x")
+        self.assertEqual(self.upload(buf.getvalue())[0], 200)  # accepted, then refused while checking
+        end = time.time() + 20
+        while time.time() < end:
+            st = json.loads(self.req("GET", "/admin/server")[1])
+            if st["error"]:
+                break
+            time.sleep(0.3)
+        self.assertIn("does not contain LocalLLMServer", st["error"])
+        self.assertEqual(self.info()["version"], st["version"])
+
+
+class TestPerformanceModes(ProxyCase):
+    def perf(self, body=None):
+        if body is None:
+            return json.loads(self.req("GET", "/admin/performance")[1])
+        status, data = self.req("POST", "/admin/performance", body)
+        self.assertEqual(status, 200, data)
+        return json.loads(data)
+
+    def test_modes_are_saved_and_shown_to_routers(self):
+        self.start()
+        self.assertEqual(self.perf()["mode"], "max")
+        self.assertEqual(self.perf({"mode": "power_save"})["effective"], "power_save")
+        self.assertEqual(json.loads(self.req("GET", "/admin/info")[1])["performance"], "power_save")
+        self.assertEqual(self.req("POST", "/admin/performance", {"mode": "turbo"})[0], 400)
+        with open(os.path.join(self.data_dir, "performance.json")) as f:
+            self.assertEqual(json.load(f)["mode"], "power_save")
+
+    def test_throttle_pauses_the_model_while_it_answers_then_ends(self):
+        self.env["LLM_SERVER_THROTTLE_HOLD_SECONDS"] = "0"  # answer at once (slowly) instead of holding
+        self.start()
+        st = self.perf({"throttle_minutes": 1})
+        self.assertEqual(st["effective"], "throttle")
+        self.assertEqual(st["duty_pct"], 25)
+        self.assertGreater(st["throttle_left_seconds"], 50)
+        seen = []
+
+        def watch():
+            end = time.time() + 6
+            while time.time() < end:
+                out = subprocess.run(["ps", "-o", "stat=", "-p", str(self.pids()[-1])], capture_output=True, text=True).stdout
+                seen.append(out.strip())
+                time.sleep(0.05)
+        t = threading.Thread(target=watch)
+        t.start()
+        status, data = self.chat("SLOW please")
+        t.join()
+        self.assertEqual(status, 200, data)
+        self.assertTrue(any(s.startswith("T") for s in seen), seen[:20])  # it was paused (stopped) at times
+        # the model can still be restarted while throttled (a paused process must not block that)
+        self.assertEqual(self.req("POST", "/admin/restart", {})[0], 200)
+        self.wait_for(lambda: self.status()["state"] == "ready", timeout=30, msg="ready after restart")
+        st = self.perf({"throttle_minutes": 0})
+        self.assertEqual(st["effective"], "max")
+        self.assertEqual(self.chat("hello")[1]["choices"][0]["message"]["content"], "ok")
+
+    def test_balanced_mode_spaces_requests_out(self):
+        self.start()
+        self.perf({"mode": "balanced"})
+        t0 = time.time()
+        self.chat("one")
+        self.chat("two")
+        self.assertGreaterEqual(time.time() - t0, 2.0)  # a 2 s gap between requests
+
+    def test_throttle_holds_requests_and_never_refuses_them(self):
+        self.env["LLM_SERVER_THROTTLE_HOLD_SECONDS"] = "2"
+        self.env["LLM_SERVER_REJECT_WHEN_BUSY"] = "1"  # max mode would answer 429 when full
+        self.env["LLM_SERVER_MAX_CONCURRENT"] = "1"
+        self.start()
+        self.perf({"throttle_minutes": 5})
+        results = []
+
+        def one(i):
+            results.append(self.chat(f"request {i}"))
+        t0 = time.time()
+        threads = [threading.Thread(target=one, args=(i,)) for i in range(4)]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        self.assertEqual([r[0] for r in results], [200] * 4, results)  # all answered, none "busy"
+        self.assertGreaterEqual(time.time() - t0, 2.0)  # held first

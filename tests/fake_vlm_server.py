@@ -7,7 +7,9 @@
 - FAKE_VLM_FAIL=1: exit right away, as if the model could not be loaded.
 - FAKE_VLM_MAX_PROMPT_CHARS=<n>: prompts longer than this are refused like mlx_vlm's prefix cache does when
   memory is short (an SSE error event for streams, HTTP 500 otherwise). Prompt sizes are logged to
-  fake_prompts.txt; max_tokens, thinking_budget and the first message to fake_bodies.jsonl."""
+  fake_prompts.txt; max_tokens, thinking_budget and the first message to fake_bodies.jsonl.
+- FAKE_VLM_METAL_OOM=1: with FAKE_VLM_MAX_PROMPT_CHARS, refuse with the GPU's own out-of-memory error instead
+  (what mlx_vlm answers when Metal runs out of memory while reading a long prompt)."""
 import json
 import os
 import sys
@@ -73,6 +75,9 @@ class H(BaseHTTPRequestHandler):
         if limit and chars > limit:
             err = ("The request cannot fit the APC prefill memory budget even alone. "
                    "Reduce the context length or memory reserve.")
+            if os.environ.get("FAKE_VLM_METAL_OOM"):
+                err = ("[METAL] Command buffer execution failed: Insufficient Memory "
+                       "(00000008:kIOGPUCommandBufferCallbackErrorOutOfMemory).")
             if data.get("stream"):
                 self.send_response(200)
                 self.send_header("Content-Type", "text/event-stream")

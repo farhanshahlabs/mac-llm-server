@@ -233,6 +233,24 @@
     <div class="card" id="capCard"><h2>Memory &amp; capacity</h2><div class="empty">loading…</div></div>
   </section>
 
+  <section class="grid" aria-label="Performance">
+    <div class="card c12" id="pfCard">
+      <h2>Performance</h2>
+      <p class="sub">How much of this Mac the model may use. Gentler modes keep your own work smooth; answers come slower.</p>
+      <div class="setbar">
+        <div class="seg" role="group" aria-label="Performance mode" id="pfModes"></div>
+        <span class="note" style="margin-left:auto">Give me my Mac back for</span>
+        <select id="pfMin" class="inp" aria-label="Minutes to throttle">
+          <option value="15">15 min</option><option value="30" selected>30 min</option><option value="60">1 hour</option><option value="120">2 hours</option><option value="240">4 hours</option>
+        </select>
+        <button id="pfGo" type="button">Throttle</button>
+        <button id="pfStop" type="button" hidden>Stop throttling</button>
+      </div>
+      <p class="note" id="pfNow" aria-live="polite"></p>
+      <div class="msg" id="pfMsg" aria-live="polite"></div>
+    </div>
+  </section>
+
   <section class="grid" aria-label="Connect an app">
     <div class="card c12">
       <details id="cxBox">
@@ -319,7 +337,7 @@
 
   <section class="grid">
     <div class="card c6"><h2>Usage by model</h2><p class="sub" id="modelSub">Tokens served in this range, with each model's speed</p><div class="bars" id="models"></div></div>
-    <div class="card c6"><h2>Usage by caller</h2><p class="sub">Which machines sent requests in this range</p><div class="bars" id="clients"></div></div>
+    <div class="card c6"><h2>Usage by caller</h2><p class="sub">Who sent requests in this range: API key label or address, and the client tag a router (LocalLLMProxy) passes on</p><div class="bars" id="clients"></div></div>
   </section>
 
   <section class="grid">
@@ -337,6 +355,46 @@
         </div>
         <div class="msg" id="remoteMsg"></div>
       </details>
+    </div>
+  </section>
+
+  <section class="grid" aria-label="Server version">
+    <div class="card c12" id="svCard">
+      <h2>Server version</h2>
+      <p class="sub" id="svSub">LocalLLMServer itself. Your config.json is kept. The old version is backed up, and it comes back by itself if the new one doesn't start.</p>
+      <div class="setbar">
+        <span id="svText" class="note">loading…</span>
+        <button id="svCheck" type="button">Check now</button>
+        <button id="svUpdate" type="button" disabled>Update now</button>
+        <button id="svZipBtn" type="button">Update from a .zip file…</button>
+        <button id="svRepo" type="button">Set GitHub link…</button>
+        <input id="svZip" type="file" accept=".zip,application/zip" hidden>
+        <span class="note" id="svPhase" aria-live="polite"></span>
+      </div>
+      <div class="msg" id="svMsg" aria-live="polite"></div>
+      <details><summary class="note">History</summary><ul class="events" id="svHist"></ul></details>
+    </div>
+  </section>
+
+  <section class="grid" aria-label="Runtime updates">
+    <div class="card c12" id="rtCard">
+      <h2>Runtime: mlx-lm &amp; mlx-vlm</h2>
+      <p class="sub">The programs that run the models. A new version is installed next to the current one, checked with the loaded model, and rolled back by itself if that check fails.</p>
+      <div class="tscroll"><table><thead><tr><th>Package</th><th>Installed</th><th>Newest</th><th></th></tr></thead><tbody id="rtBody"><tr><td colspan="4" class="empty">loading…</td></tr></tbody></table></div>
+      <div class="setbar">
+        <label class="chk" for="rtMode">Updates</label>
+        <select id="rtMode" class="inp" aria-label="Runtime update mode">
+          <option value="off">Off</option>
+          <option value="notify">Tell me (one-click update)</option>
+          <option value="auto">Automatic</option>
+        </select>
+        <button id="rtCheck" type="button">Check now</button>
+        <button id="rtUpdate" type="button" disabled>Update now</button>
+        <span class="note" id="rtPhase" aria-live="polite"></span>
+      </div>
+      <p class="note" id="rtInfo"></p>
+      <div class="msg" id="rtMsg" aria-live="polite"></div>
+      <details id="rtLogBox"><summary class="note">History &amp; log</summary><ul class="events" id="rtHist"></ul><pre class="note" id="rtLog" style="white-space:pre-wrap;max-height:240px;overflow:auto"></pre></details>
     </div>
   </section>
 
@@ -362,6 +420,21 @@
       </details>
     </div>
   </section>
+
+  <section class="grid" aria-label="Uninstall">
+    <div class="card c12">
+      <details id="unBox">
+        <summary class="h2">Uninstall</summary>
+        <p class="sub" style="margin-top:4px">Remove LocalLLMServer from this Mac. Choose what to delete; the server stops and this page stops working.</p>
+        <div id="unList"><div class="empty">loading…</div></div>
+        <div class="setbar">
+          <input id="unConfirm" class="inp" placeholder="type UNINSTALL" aria-label="Type UNINSTALL to confirm" autocomplete="off" style="width:180px">
+          <button id="unGo" class="danger" type="button" disabled>Uninstall</button>
+        </div>
+        <div class="msg" id="unMsg" aria-live="polite"></div>
+      </details>
+    </div>
+  </section>
 </div>
 
 <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.3/dist/chart.umd.min.js"></script>
@@ -372,6 +445,8 @@
   // ---------------------------------------------------------------- helpers
   const $ = (s, r) => (r || document).querySelector(s);
   function el(tag, cls, text) { const e = document.createElement(tag); if (cls) e.className = cls; if (text != null) e.textContent = text; return e; }
+  // "127.0.0.1" -> "this Mac"; "jira-bot via 127.0.0.1" -> "jira-bot via this Mac" (tags sent by a router in X-Client)
+  function callerName(c) { if (!c) return c; return String(c).replace(/(^| via )(127\.0\.0\.1|::1)$/, (m, p) => p + 'this Mac'); }
   const css = n => getComputedStyle(document.documentElement).getPropertyValue(n).trim();
   function store(k, v) { try { if (v === undefined) return localStorage.getItem(k); localStorage.setItem(k, v); } catch (e) { return null; } }
   function alpha(hex, a) { const n = parseInt(hex.slice(1), 16); return `rgba(${n >> 16},${(n >> 8) & 255},${n & 255},${a})`; }
@@ -461,8 +536,9 @@
     pill.appendChild(ico); pill.appendChild(el('span', null, label)); row.appendChild(pill);
     row.appendChild(el('span', 'model', s.current_model || s.desired_model || 'no model loaded'));
     if (s.current_model && s.backend) {
-      const t = el('span', 'tag', s.speculative ? 'fast mode: MTP drafter + images (mlx-vlm)' : s.backend === 'vlm' ? 'with image support (mlx-vlm)' : 'text (mlx-lm)');
+      const t = el('span', 'tag', s.speculative ? 'fast mode: MTP drafter + images (mlx-vlm)' : s.vlm_only ? 'text and images (mlx-vlm)' : s.backend === 'vlm' ? 'with image support (mlx-vlm)' : 'text (mlx-lm)');
       t.title = s.speculative ? 'Speculative decoding: the model\'s own MTP head drafts tokens that the model checks in one pass (about 2x faster writing, same quality). Text and images.'
+        : s.vlm_only ? 'Runs on mlx_vlm.server for text and images (mlx-lm can\'t load this model yet).'
         : s.backend === 'vlm' ? 'Loaded on mlx_vlm.server for an image request; switches back to the text server after a few idle minutes.' : 'Image requests reload it on mlx_vlm.server automatically.';
       row.appendChild(t);
     }
@@ -727,7 +803,7 @@
       if (r.stream) b.appendChild(el('span', 'tag', 'stream')); if (r.attempts > 1) b.appendChild(el('span', 'tag', 'retried ×' + (r.attempts - 1)));
       if (r.images) b.appendChild(el('span', 'tag', '🖼 ' + r.images)); if (r.backend === 'vlm') b.appendChild(el('span', 'tag', 'vision'));
       s.appendChild(b); tr.appendChild(s);
-      const from = el('td', 'trunc', r.client === '127.0.0.1' || r.client === '::1' ? 'this Mac' : (r.client || '–')); tr.appendChild(from);
+      const from = el('td', 'trunc', callerName(r.client) || '–'); from.title = r.client || ''; tr.appendChild(from);
       const pr = el('td', 'r', compact(r.prompt)); if (r.cached) pr.title = r.cached + ' tokens from the prompt cache'; tr.appendChild(pr);
       const rep = el('td', 'r', r.status === 'ok' ? compact(r.completion) + (r.estimated ? '~' : '') : '–'); if (r.estimated) rep.title = 'estimated (the model did not report usage)'; tr.appendChild(rep);
       tr.appendChild(el('td', 'r', r.ttft_ms == null ? '–' : fmtMs(r.ttft_ms)));
@@ -770,7 +846,7 @@
     if (!bc || !bc.labels.length) { box.appendChild(el('div', 'empty', 'No usage in this range.')); return; }
     const max = Math.max.apply(null, bc.requests.concat([1]));
     bc.labels.forEach((l, i) => {
-      const row = el('div', 'row'); row.appendChild(el('span', 'nm', l === '127.0.0.1' || l === '::1' ? 'this Mac' : l === 'unknown' ? 'earlier (not recorded)' : l));
+      const row = el('div', 'row'); row.appendChild(el('span', 'nm', l === 'unknown' ? 'earlier (not recorded)' : callerName(l)));
       const tr = el('div'); const bar = el('div', 'bar'); bar.style.width = Math.max(2, bc.requests[i] / max * 100) + '%'; tr.appendChild(bar); row.appendChild(tr);
       row.appendChild(el('span', 'num ink2', `${compact(bc.requests[i])} req · ${compact(bc.tokens[i])} tok`)); box.appendChild(row);
     });
@@ -1242,6 +1318,165 @@
   $('#setAdv').addEventListener('change', () => { store('setAdv', $('#setAdv').checked ? '1' : '0'); filterSettings(); });
   $('#setQ').addEventListener('input', filterSettings);
 
+  // ---------------------------------------------------------------- runtime updates (mlx-lm / mlx-vlm)
+  let RT = null, rtPoll = null;
+  function rtMsg(text, ok) { const m = $('#rtMsg'); m.textContent = text || ''; m.style.color = ok ? 'var(--ink2)' : ''; }
+  function renderRuntime(d) {
+    RT = d; const body = $('#rtBody'); body.textContent = '';
+    d.packages.forEach(p => {
+      const tr = el('tr');
+      tr.appendChild(el('td', null, p.name));
+      const inst = el('td', null, p.version || (p.present ? 'unknown version' : '–')); inst.title = p.path || ''; tr.appendChild(inst);
+      tr.appendChild(el('td', null, p.latest || '–'));
+      const failed = p.latest && p.failed.indexOf(p.latest) >= 0;
+      tr.appendChild(el('td', failed || !p.present ? 'errmsg' : 'note', !p.present ? 'not installed' : p.update ? (failed ? 'update available (failed its check before)' : 'update available') : p.latest ? 'up to date' : ''));
+      body.appendChild(tr);
+    });
+    const mode = $('#rtMode'); mode.value = d.mode; mode.disabled = !d.editable || d.running;
+    const missing = d.packages.some(p => !p.present);
+    const any = d.packages.some(p => p.update) || missing;
+    $('#rtUpdate').textContent = missing ? 'Install now' : 'Update now';
+    $('#rtUpdate').disabled = !d.editable || d.running || !any || !d.uv;
+    $('#rtCheck').disabled = !d.editable || d.running;
+    $('#rtPhase').textContent = d.running ? (d.phase || 'working') + '…' : d.pending ? 'checking the new version…' : '';
+    const when = { off: 'No checks.', notify: `Checked daily at ${String(d.update_hour).padStart(2, '0')}:00; you choose when to update.`, auto: `Checked daily at ${String(d.update_hour).padStart(2, '0')}:00 and installed then, while no request is running.` }[d.mode] || '';
+    $('#rtInfo').textContent = (d.uv ? '' : 'uv was not found, so updates can\'t be installed. ') + when
+      + (d.last_check ? ' Last check ' + ago(d.last_check) + '.' : '') + (d.check_error ? ' Last check failed: ' + d.check_error : '')
+      + (d.editable ? '' : ' Can only be changed from this Mac itself.');
+    const hist = $('#rtHist'); hist.textContent = '';
+    (d.history || []).forEach(h => {
+      const v = Object.keys(h.versions || {}).map(k => `${k} ${h.versions[k][0] || '?'} → ${h.versions[k][1]}`).join(', ');
+      const li = el('li', h.result === 'ok' ? null : 'errmsg', `${fmtTime(h.time, true)}: ${h.result}${v ? ' (' + v + ')' : ''}${h.note ? ': ' + h.note : ''}`);
+      hist.appendChild(li);
+    });
+    if (!(d.history || []).length) hist.appendChild(el('li', 'note', 'No updates yet.'));
+    $('#rtLog').textContent = (d.log || []).join('\n');
+    if ((d.running || d.pending) && !rtPoll) rtPoll = setInterval(loadRuntime, 3000);
+    if (!d.running && !d.pending && rtPoll) { clearInterval(rtPoll); rtPoll = null; }
+  }
+  async function loadRuntime() {
+    let r; try { r = await getJSON('/admin/runtime'); } catch (e) { r = null; }
+    if (!r || !r.ok || !r.data || !Array.isArray(r.data.packages)) { if (!rtPoll) { const b = $('#rtBody'); b.textContent = ''; const tr = el('tr'); const td = el('td', 'empty errmsg', 'Could not load the runtime status' + (r ? ' (HTTP ' + r.status + ')' : '') + '.'); td.colSpan = 4; tr.appendChild(td); b.appendChild(tr); } return; }
+    renderRuntime(r.data);
+  }
+  async function runtimeAction(action, body, busyText) {
+    rtMsg(busyText || '', true);
+    let r; try { r = await postJSON('/admin/runtime/' + action, body || {}); } catch (e) { r = { ok: false, status: 0, data: { error: e.message } }; }
+    if (!r.ok || !r.data || r.data.ok === false) { rtMsg((errText(r.data) || 'HTTP ' + r.status)); loadRuntime(); return; }
+    renderRuntime(r.data); rtMsg('', true);
+  }
+  $('#rtCheck').addEventListener('click', () => runtimeAction('check', {}, 'Checking PyPI…'));
+  $('#rtUpdate').addEventListener('click', () => {
+    const list = RT ? RT.packages.filter(p => p.update).map(p => `${p.name} ${p.version || '?'} → ${p.latest}`).join(', ') : '';
+    if (confirm(`Update ${list}?\n\nThe new version is installed next to the current one first (the model keeps serving). Then the server restarts on it once no request is running, and checks that the model loads and answers. If not, it switches back by itself.`)) runtimeAction('update', {}, 'Starting the update…');
+  });
+  $('#rtMode').addEventListener('change', () => runtimeAction('mode', { mode: $('#rtMode').value }, 'Saving…'));
+
+  // ---------------------------------------------------------------- server version (self-update)
+  let SV = null, svPoll = null;
+  function renderServer(d) {
+    SV = d;
+    const latest = d.latest ? (d.update ? `Newest: ${d.latest} (${d.source || 'GitHub'})` : 'Up to date') : d.repo ? 'Not checked yet' : 'No GitHub link set yet';
+    $('#svRepo').textContent = d.repo ? 'Change GitHub link…' : 'Set GitHub link…'; $('#svRepo').title = d.repo ? 'Now: ' + d.repo : '';
+    $('#svText').textContent = `Installed: ${d.version}. ${latest}.` + (d.last_check ? ' Last check ' + ago(d.last_check) + '.' : '') + (d.check_error ? ' Check failed: ' + d.check_error : '');
+    $('#svCheck').disabled = !d.editable || !d.repo || d.running;
+    $('#svUpdate').disabled = !d.editable || !d.update || d.running || d.pending;
+    $('#svZipBtn').disabled = !d.editable || d.running || d.pending;
+    $('#svPhase').textContent = d.running ? (d.phase || 'working') + '…' : d.pending ? 'checking the new version…' : '';
+    const m = $('#svMsg'); m.textContent = d.error || ''; m.style.color = '';
+    const hist = $('#svHist'); hist.textContent = '';
+    (d.history || []).forEach(h => hist.appendChild(el('li', h.result === 'ok' ? null : 'errmsg', `${fmtTime(h.time, true)}: ${h.result} (${(h.versions || []).join(' → ')})${h.note ? ': ' + h.note : ''}`)));
+    if (!(d.history || []).length) hist.appendChild(el('li', 'note', 'No updates yet.'));
+    if ((d.running || d.pending) && !svPoll) svPoll = setInterval(loadServerVersion, 3000);
+    if (!d.running && !d.pending && svPoll) { clearInterval(svPoll); svPoll = null; }
+  }
+  async function loadServerVersion() {
+    let r; try { r = await getJSON('/admin/server'); } catch (e) { r = null; }  // fails while restarting: try again later
+    if (r && r.ok && r.data && r.data.version) renderServer(r.data);
+  }
+  async function serverAction(action, body, contentType) {
+    let r; try { r = await getJSON('/admin/server/' + action, { method: 'POST', headers: { 'Content-Type': contentType || 'application/json' }, body: body || '{}' }); } catch (e) { r = { ok: false, status: 0, data: { error: e.message } }; }
+    if (!r.ok || !r.data || r.data.ok === false) { const m = $('#svMsg'); m.textContent = errText(r.data) || 'HTTP ' + r.status; return; }
+    renderServer(r.data);
+    if (!svPoll) svPoll = setInterval(loadServerVersion, 3000);
+  }
+  $('#svCheck').addEventListener('click', () => serverAction('check'));
+  $('#svUpdate').addEventListener('click', () => { if (SV && confirm(`Update LocalLLMServer ${SV.version} → ${SV.latest}?\n\nThe server restarts once no request is running (about a minute without service). If the new version doesn't start properly, the old one comes back by itself.`)) serverAction('update'); });
+  $('#svZipBtn').addEventListener('click', () => $('#svZip').click());
+  $('#svRepo').addEventListener('click', () => openSettings('server_update_repo'));
+  $('#svZip').addEventListener('change', async () => {
+    const f = $('#svZip').files[0]; $('#svZip').value = ''; if (!f) return;
+    if (!confirm(`Install LocalLLMServer from "${f.name}"?\n\nThe server restarts once no request is running. If the new version doesn't start properly, the old one comes back by itself.`)) return;
+    serverAction('upload', await f.arrayBuffer(), 'application/zip');
+  });
+
+  // ---------------------------------------------------------------- performance modes and throttle
+  const PF_HELP = { max: 'Everything: fastest answers.', balanced: 'About 60% speed: the model pauses part of every second, leaving room for your work. One request at a time.', power_save: 'Your apps always go first (background priority): about 40% speed, cooler and quieter.', auto: 'Max while you are away from the Mac, Balanced while you use it.' };
+  let PF = null;
+  function renderPerf(d) {
+    PF = d; const box = $('#pfModes'); box.textContent = '';
+    d.modes.forEach(m => {
+      const b = el('button', d.mode === m.id ? 'on' : null, m.label); b.type = 'button'; b.title = PF_HELP[m.id] || '';
+      b.setAttribute('aria-pressed', d.mode === m.id ? 'true' : 'false'); b.disabled = !d.editable;
+      b.addEventListener('click', () => perfAction({ mode: m.id })); box.appendChild(b);
+    });
+    const throttled = d.effective === 'throttle';
+    $('#pfStop').hidden = !throttled; $('#pfGo').disabled = !d.editable; $('#pfStop').disabled = !d.editable;
+    const parts = ['Now: ' + d.effective_label];
+    if (throttled) parts.push(`for ${fmtDur(d.throttle_left_seconds)} more, then back to ${(d.modes.find(m => m.id === d.mode) || {}).label}`);
+    if (throttled && d.hold_seconds) parts.push(`new requests wait up to ${fmtDur(d.hold_seconds)} before they are answered (never refused)`);
+    if (d.duty_pct < 100) parts.push(`the model runs ${d.duty_pct}% of the time while answering`);
+    if (d.background) parts.push('your apps have priority');
+    if (d.gap_seconds) parts.push(`${d.gap_seconds} s between requests`);
+    $('#pfNow').textContent = parts.join(' · ') + '. ' + (PF_HELP[d.mode] || '');
+  }
+  async function loadPerf() {
+    let r; try { r = await getJSON('/admin/performance'); } catch (e) { r = null; }
+    if (r && r.ok && r.data && r.data.modes) renderPerf(r.data);
+  }
+  async function perfAction(body) {
+    let r; try { r = await postJSON('/admin/performance', body); } catch (e) { r = { ok: false, status: 0, data: { error: e.message } }; }
+    if (!r.ok || !r.data || r.data.ok === false) { $('#pfMsg').textContent = errText(r.data) || 'HTTP ' + r.status; return; }
+    $('#pfMsg').textContent = ''; renderPerf(r.data);
+  }
+  $('#pfGo').addEventListener('click', () => perfAction({ throttle_minutes: Number($('#pfMin').value) }));
+  $('#pfStop').addEventListener('click', () => perfAction({ throttle_minutes: 0 }));
+  setInterval(loadPerf, 10000);
+
+  // ---------------------------------------------------------------- uninstall
+  function fmtBytes(b) { if (!b) return ''; const g = b / 1024 ** 3; return g >= 1 ? g.toFixed(1) + ' GB' : b < 1024 ** 2 ? 'under 1 MB' : (b / 1024 ** 2).toFixed(0) + ' MB'; }
+  let UN = null;
+  async function loadUninstall() {
+    let r; try { r = await getJSON('/admin/uninstall'); } catch (e) { r = null; }
+    const box = $('#unList'); box.textContent = '';
+    if (!r || !r.ok || !r.data || !Array.isArray(r.data.items)) { box.appendChild(el('div', 'empty errmsg', 'Could not load the list' + (r ? ' (HTTP ' + r.status + ')' : '') + '.')); return; }
+    UN = r.data;
+    UN.items.forEach(it => {
+      const row = el('label', 'chk'); row.style.display = 'flex'; row.style.gap = '8px'; row.style.margin = '6px 0'; row.style.alignItems = 'flex-start';
+      const cb = el('input'); cb.type = 'checkbox'; cb.value = it.key; cb.checked = !!it.default; cb.disabled = !!it.required || !UN.editable;
+      row.appendChild(cb);
+      const t = el('span', null, it.label + (it.bytes ? ' (' + fmtBytes(it.bytes) + ')' : ''));
+      if (it.warn) { t.appendChild(el('br')); t.appendChild(el('span', 'note', it.warn)); }
+      if (it.paths && it.paths.length) t.title = it.paths.join('\n');
+      row.appendChild(t); box.appendChild(row);
+    });
+    if (!UN.editable) box.appendChild(el('div', 'hint', 'Uninstalling is only possible from this Mac itself (open the dashboard at http://localhost).'));
+    unCheck();
+  }
+  function unCheck() { $('#unGo').disabled = !UN || !UN.editable || $('#unConfirm').value.trim() !== 'UNINSTALL'; }
+  $('#unConfirm').addEventListener('input', unCheck);
+  $('#unBox').addEventListener('toggle', () => { if ($('#unBox').open) loadUninstall(); });
+  $('#unGo').addEventListener('click', async () => {
+    const items = Array.from(document.querySelectorAll('#unList input[type=checkbox]')).filter(c => c.checked && !c.disabled).map(c => c.value);
+    const names = UN.items.filter(i => i.required || items.indexOf(i.key) >= 0).map(i => '• ' + i.label).join('\n');
+    if (!confirm('This deletes:\n' + names + '\n\nIt cannot be undone. Continue?')) return;
+    $('#unGo').disabled = true;
+    let r; try { r = await postJSON('/admin/uninstall', { items, confirm: 'UNINSTALL' }); } catch (e) { r = { ok: false, status: 0, data: { error: e.message } }; }
+    const m = $('#unMsg');
+    if (!r.ok || !r.data || r.data.ok === false) { m.textContent = 'Not uninstalled: ' + (errText(r.data) || 'HTTP ' + r.status); unCheck(); return; }
+    m.style.color = 'var(--ink2)'; m.textContent = r.data.message + ' A log is written to the temporary folder (localllmserver-uninstall.log).';
+  });
+
   // ---------------------------------------------------------------- all-time range extras
   function renderRangeInfo(st) {
     const since = RANGE === 'all' && st.all_time && st.all_time.since;
@@ -1279,7 +1514,8 @@
   setInterval(loadStatus, 5000);
   setInterval(loadStats, 30000);
   loadStatus().then(loadStats).then(() => { $('#updated').textContent = 'Updated just now'; });
-  loadModels(); loadModelTable().then(loadRecommended);
+  loadModels(); loadModelTable().then(loadRecommended); loadRuntime(); loadServerVersion(); loadPerf();
+  setInterval(() => { if (!rtPoll) loadRuntime(); }, 60000);
 })();
 </script>
 </body>

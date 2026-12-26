@@ -63,24 +63,24 @@ limit, which is about 75% of RAM:
 
 ## Quick start
 
-Requirements:
-- An Apple Silicon Mac on macOS 14+.
-- The Xcode Command Line Tools (`xcode-select --install`).
-- [uv](https://docs.astral.sh/uv/) (`brew install uv`).
+**Not a developer?** Follow [INSTALL.md](INSTALL.md): download the .zip, double-click **Install LLM Server.command**.
+
+Requirements: an Apple Silicon Mac on macOS 14+. The installer adds what is missing (the Xcode Command Line Tools
+and [uv](https://docs.astral.sh/uv/), after asking).
 
 ```bash
-git clone <this repo> ~/local-llm-server
+git clone https://github.com/farhanshahlabs/mac-llm-server ~/local-llm-server
 cd ~/local-llm-server
-./install.sh --profile 32gb          # or 16gb, 64gb; or --model <hugging face id>
+./install.sh                         # settings picked from this Mac's memory; or --profile 16gb|32gb|64gb
 ```
 
 The installer:
-1. Checks the Mac.
+1. Checks the Mac; installs the Command Line Tools and uv if they are missing.
 2. Installs `mlx-lm` and `mlx-vlm` in their own environments.
-3. Creates `config.json`.
-4. Downloads the default model.
-5. Runs the test suite against fake models (~3 minutes).
-6. Starts the launchd service `com.localllm.server` and waits until the model answers.
+3. Creates `config.json` (from the profile that fits this Mac's memory).
+4. Downloads the default model (asks first; `--yes` doesn't ask).
+5. Runs the test suite against fake models (~5 minutes; `--skip-tests` skips it).
+6. Starts the launchd service `com.localllm.server`, waits until the model answers and opens the dashboard.
 
 Re-run it any time to update or change options:
 - `--model mlx-community/...` sets the default model.
@@ -183,7 +183,9 @@ The server is open by default, which is fine on your own machine or a trusted ne
 - **What needs a key:** `/v1/*` and every admin change need `Authorization: Bearer <key>`. Read-only pages and
   status stay open.
 - **In the browser:** the chat page and dashboard ask for a key once and remember it.
-- **Usage:** the dashboard shows usage per key **label** instead of per IP address.
+- **Usage:** the dashboard shows usage per key **label** instead of per IP address. Behind a router such as
+  LocalLLMProxy, the client tag it passes on in `X-Client` is shown too: `jira-bot via 192.168.1.9` (a label for
+  statistics only; access and limits still go by the API key).
 - **Rate limits:** `rpm` limits a key to that many requests per minute. Automation that floods the model gets a
   `429` with `Retry-After`, while everyone else is unaffected.
 - **Safety:** keys are never shown on the Settings page; edit them in `config.json`. Deleting model files and
@@ -259,11 +261,36 @@ The end-to-end tests run the real server against fake `mlx_lm.server` / `mlx_vlm
 crashes, hangs, out-of-memory recovery, streaming, queueing, image switching, downloads, presets, API keys and
 log rotation. See [CONTRIBUTING.md](CONTRIBUTING.md).
 
+## Performance modes
+
+The dashboard's **Performance** card: **Max** (everything), **Balanced** (the model pauses part of every second:
+~60% speed, one request at a time), **Power save** (macOS background priority, your own apps always go first: ~40%)
+and **Auto** (Max while you are away from the Mac, Balanced while you use it). **Give me my Mac back for N minutes**
+throttles it (~18% speed; new requests wait up to `throttle_hold_seconds`, 5 minutes) and then goes back to the chosen
+mode. Requests are never refused because of a mode. Speeds measured on an M5 Pro with Qwen4-35B-A3B 6-bit (51 tok/s
+at Max). From a script: `curl -X POST localhost:8080/admin/performance -d '{"throttle_minutes": 30}'`.
+
+## Updates
+
+Both are one click on the dashboard, and both undo themselves if the new version doesn't work:
+
+- **Server version** (this project): from GitHub (setting `server_update_repo`, `"owner/name"`) or from a .zip you
+  choose. The current files are backed up to `~/Library/Application Support/LocalLLMServer/server-backups`, the new
+  ones are checked (every `.py` must compile) and copied in (`config.json` is kept), and the server restarts. A guard
+  process started from the backup copies it back if the new version isn't healthy in time, even if it can't start.
+- **Runtime** (`mlx-lm`, `mlx-vlm`): checked daily at `runtime_update_hour`. `runtime_updates`: `off`, `notify`
+  (default: one-click "Update now") or `auto`. A new version is installed next to the current one
+  (`.../LocalLLMServer/runtimes/<package>-<version>`), the server switches to it and checks that the model loads and
+  answers; if not, it switches back. A version that failed is not tried again automatically.
+
 ## Uninstall
 
+On the dashboard (**Uninstall**, type `UNINSTALL`), by double-clicking **Uninstall LLM Server.command**, or:
+
 ```bash
-./uninstall.sh            # stops the service; keeps models, history and logs
-./uninstall.sh --purge    # also deletes usage history and logs
+./uninstall.sh            # stops and removes the service; keeps models, history, logs and this folder
+./uninstall.sh --purge    # also deletes usage history, logs and installed runtime versions
+./uninstall.sh --all      # also deletes downloaded models, the mlx-lm / mlx-vlm tools and this folder
 ```
 
 ## License

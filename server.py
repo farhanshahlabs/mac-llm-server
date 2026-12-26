@@ -60,6 +60,9 @@ from urllib.parse import urlparse, parse_qs
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import mlx_profile  # noqa: E402  (hardware/model-aware limits + crash-adaptive state)
+import runtime_update  # noqa: E402  (side-by-side mlx-lm / mlx-vlm updates with rollback)
+import server_update  # noqa: E402  (updates of this server's own files, with backup and a guard)
+import performance  # noqa: E402  (max / balanced / power save / auto modes and the timed throttle)
 import compaction  # noqa: E402  (shortens conversations that outgrow the context window)
 import model_catalog  # noqa: E402  (downloaded models, default, disabled, background downloads)
 import usage_store  # noqa: E402  (SQLite usage/event/health history for the dashboard)
@@ -125,6 +128,56 @@ def _python_of(script):
 
 MLX_SERVER_BIN = _env("SERVER_BIN", _find_server_bin())
 MLX_PYTHON = _env("MLX_PYTHON", _python_of(MLX_SERVER_BIN))
+_LM_TYPES_SCRIPT = r"""
+import importlib.util, json, os, re
+spec = importlib.util.find_spec("mlx_lm")
+d = os.path.dirname(spec.origin)
+types = [f[:-3] for f in os.listdir(os.path.join(d, "models")) if f.endswith(".py") and not f.startswith("_")]
+remap = {}
+try:
+    src = open(os.path.join(d, "utils.py")).read()
+    m = re.search(r"MODEL_REMAPPING\s*=\s*\{(.*?)\}", src, re.S)
+    if m:
+        remap = dict(re.findall(r"[\"']([\w.-]+)[\"']\s*:\s*[\"']([\w.-]+)[\"']", m.group(1)))
+except OSError:
+    pass
+print(json.dumps({"types": types, "remap": remap}))
+"""
+_lm_types_cache = {}
+
+
+def _lm_model_types():
+    """{"types": [...], "remap": {...}}: the model architectures the installed mlx-lm can load, or None if unknown
+    (then every model is assumed to load). Read from its package folder, without importing it; cached until
+    the runtime is updated."""
+    if "v" not in _lm_types_cache:
+        v = None
+        if MLX_PYTHON and os.path.exists(MLX_PYTHON):
+            try:
+                out = subprocess.run([MLX_PYTHON, "-I", "-c", _LM_TYPES_SCRIPT], capture_output=True, text=True,
+                                     timeout=30)
+                v = json.loads(out.stdout) if out.returncode == 0 else None
+                if v is not None and not v.get("types"):
+                    v = None
+            except (OSError, ValueError, subprocess.SubprocessError):
+                v = None
+        _lm_types_cache["v"] = v
+    return _lm_types_cache["v"]
+
+
+def lm_can_load(model):
+    """False only when we know mlx-lm has no code for the model's architecture (e.g. qwen4_moe on mlx-lm 0.32):
+    such a model always runs on mlx_vlm.server."""
+    known = _lm_model_types()
+    if not known:
+        return True
+    mtype = mlx_profile.model_type(resolve_model(model))
+    if not mtype:
+        return True
+    mtype = known["remap"].get(mtype, mtype)
+    return mtype in known["types"] or mtype.replace("-", "_") in known["types"]
+
+
 # Model to keep loaded. Set "default_model" in config.json (or pick a default on the dashboard).
 DEFAULT_MODEL = _env("DEFAULT_MODEL", "mlx-community/Qwen2.5-7B-Instruct-4bit")
 
@@ -152,15 +205,36 @@ def _disk_free_gib():
         return None
 
 
-_REFUSAL_RE = re.compile(r"cannot fit the APC prefill memory budget|Insufficient memory to merge the APC prefill",
-                         re.I)
+_REFUSAL_RE = re.compile(r"cannot fit the APC prefill memory budget|Insufficient memory to merge the APC prefill"
+                         r"|Insufficient memory for APC prefill", re.I)
+# The GPU itself ran out of memory while reading a long prompt (mlx_vlm answers 500 "Generation failed: [METAL] ...").
+# The process usually survives, but it is restarted anyway before the (shortened) prompt is tried again.
+_METAL_OOM_RE = re.compile(r"kIOGPUCommandBufferCallbackErrorOutOfMemory|\[METAL\][^\n]{0,80}Insufficient Memory")
 
 
 def _memory_refusal(data):
     """mlx_vlm.server's "this prompt does not fit in memory" error text, if `data` carries it."""
     text = data.decode("utf-8", "replace") if isinstance(data, (bytes, bytearray)) else str(data or "")
-    m = _REFUSAL_RE.search(text)
+    m = _REFUSAL_RE.search(text) or _METAL_OOM_RE.search(text)
     return m.group(0) if m else None
+
+
+def _looks_like_memory_trouble(text):
+    """A failed start that lower memory limits could fix: out of memory, killed by the system, or too slow to load."""
+    return bool(mlx_profile.is_oom_log_text(text) or re.search(r"code -9\b|code -6\b|Timed out|timed out", text))
+
+
+def _log_tail(path, size=6000):
+    try:
+        with open(path, "rb") as f:
+            f.seek(max(0, os.path.getsize(path) - size))
+            return f.read().decode("utf-8", "replace")
+    except OSError:
+        return ""
+
+
+def _is_metal_oom(refusal):
+    return bool(refusal and _METAL_OOM_RE.search(refusal))
 
 
 def _dir_size(path):
@@ -177,7 +251,7 @@ def _dir_size(path):
 
 UPSTREAM_HOST = "127.0.0.1"
 UPSTREAM_PORT = _env("UPSTREAM_PORT", 8090, int)
-VERSION = "1.3.0"
+VERSION = "1.4.0"
 MACHINE_NAME = _env("NAME", socket.gethostname().split(".")[0])  # shown on the dashboard and to LocalLLMProxy
 MAX_GPU_GIB = _env("MAX_GPU_GIB", 0, float)  # cap on memory the model may use (0 = MLX's own limit, ~75% of RAM)
 UPSTREAM = f"http://{UPSTREAM_HOST}:{UPSTREAM_PORT}"
@@ -195,10 +269,26 @@ DAILY_RESTART_HOUR = _env("DAILY_LOAD_HOUR", 18, int)      # local time: reload 
 DAILY_RESTART_MINUTE = _env("DAILY_LOAD_MINUTE", 0, int)
 
 DATA_DIR = os.path.expanduser(_env("DATA_DIR", "~/Library/Application Support/LocalLLMServer"))
+# Runtime updates (runtime_update.py): installed side by side under DATA_DIR/runtimes, checked, rolled back on failure.
+RUNTIME_UPDATES = _env("RUNTIME_UPDATES", "notify")
+RUNTIME_UPDATE_HOUR = _env("RUNTIME_UPDATE_HOUR", 4, int)
+RUNTIME_VERIFY_SECONDS = _env("RUNTIME_VERIFY_SECONDS", 1200, int)
+PYPI_URL = _env("PYPI_URL", "https://pypi.org/pypi/{package}/json")
+UV_BIN = runtime_update.find_uv(_env("UV_BIN", None))
+LAUNCHD_LABEL = _env("LAUNCHD_LABEL", "com.localllm.server")
+SERVER_UPDATE_REPO = _env("SERVER_UPDATE_REPO", "")
+GITHUB_API_URL = _env("GITHUB_API_URL", "https://api.github.com")
+PERFORMANCE_MODE = _env("PERFORMANCE_MODE", "max")
+POWER_SAVE_DUTY_PCT = _env("POWER_SAVE_DUTY_PCT", 100, int)
+BALANCED_DUTY_PCT = _env("BALANCED_DUTY_PCT", 70, int)
+THROTTLE_DUTY_PCT = _env("THROTTLE_DUTY_PCT", 25, int)
+AUTO_IDLE_SECONDS = _env("AUTO_IDLE_SECONDS", 120, int)
+THROTTLE_HOLD_SECONDS = _env("THROTTLE_HOLD_SECONDS", 300, int)
 DB_PATH = os.path.join(DATA_DIR, "usage.db")
 REMOTES_PATH = os.path.join(DATA_DIR, "remotes.json")
 ADAPTIVE_PATH = os.path.join(DATA_DIR, "adaptive.json")
-CHILD_LOG_PATH = os.path.join(os.path.expanduser(_env("LOG_DIR", "~/Library/Logs/LocalLLMServer")), "mlxserver-child.log")
+LOG_DIR = os.path.expanduser(_env("LOG_DIR", "~/Library/Logs/LocalLLMServer"))
+CHILD_LOG_PATH = os.path.join(LOG_DIR, "mlxserver-child.log")
 
 # Robustness tuning. Slow is fine; crashing is not.
 SUPERVISE_INTERVAL = _env("SUPERVISE_INTERVAL", 3.0, float)    # watchdog tick
@@ -726,6 +816,7 @@ def kill_stale_upstream(port=None):
         if not any(s in cmd for s in ("mlx_lm", "mlx_vlm", "fake_mlx", "fake_vlm")):
             continue
         try:
+            os.kill(int(pid), signal.SIGCONT)  # it may have been paused by a throttle when the old proxy died
             os.kill(int(pid), signal.SIGTERM)
             for _ in range(50):
                 time.sleep(0.2)
@@ -775,6 +866,7 @@ class ModelManager:
         self.profile_key = None
         self._profiles = {}             # (model, safety, backend) -> profile
         self.context_caps = {}          # (model, backend) -> lower context limit learned from refusals
+        self.oom_caps = {}              # (model, backend) -> limit learned from a GPU out-of-memory (kept across restarts)
         self.hw = None
         self._scan_pos = 0
         self._fatal_text = ""
@@ -825,6 +917,8 @@ class ModelManager:
                 "backend": self.current_backend if self.current_model else None,
                 "vision_available": bool(VISION_MODE and os.path.exists(VISION_SERVER_BIN)),
                 "speculative": bool(self.current_model and self.current_backend == "vlm" and self.drafter(self.current_model)),
+                "vlm_only": bool(self.current_model and self.current_backend == "vlm" and not self.configured_drafter(self.current_model)
+                                 and self.needs_vlm(self.current_model)),
                 "serving_mode": "parallel" if self.parallel else "single",
                 "serving_mode_pending": self.mode_pending,
                 "serving_modes": bool(self.current_model and self.configured_drafter(self.current_model)),
@@ -890,7 +984,7 @@ class ModelManager:
             self._profiles[key] = profile
             if refresh:
                 self.context_caps.pop((model, backend), None)  # a fresh start: forget refusals seen before
-                self.profile, self.profile_key = profile, key
+                self.profile, self.profile_key = self._capped(model, backend, profile), key  # GPU-OOM limits stay
                 self.weights_bytes = info.get("weights_bytes")
         if refresh:
             self._log(f"profile for {model} on {backend}: {profile} (model: {info})")
@@ -910,25 +1004,33 @@ class ModelManager:
             return None
 
     def _capped(self, model, backend, profile):
-        cap = self.context_caps.get((model, backend))
+        caps = [c for c in (self.context_caps.get((model, backend)), self.oom_caps.get((model, backend))) if c]
+        cap = min(caps) if caps else None
         if not cap or cap >= profile["max_context_tokens"]:
             return profile
         return dict(profile, max_context_tokens=cap, default_max_tokens=min(profile["default_max_tokens"], max(1024, cap // 2)))
 
-    def note_context_refusal(self, model, backend, tokens):
+    def note_context_refusal(self, model, backend, tokens, gpu_oom=False):
         """The model server refused a prompt of `tokens` for lack of memory although our profile said it
-        fits (e.g. other apps are using RAM). Lower the limit until the model is restarted."""
+        fits (e.g. other apps are using RAM). Lower the limit until the model is restarted.
+        gpu_oom: the GPU itself ran out of memory reading the prompt. That limit is kept across model restarts
+        (until this server restarts), because the restart that follows would otherwise forget it."""
         model = resolve_model(model)
         cap = max(4096, int(tokens * 0.92) // 1024 * 1024)
+        caps = self.oom_caps if gpu_oom else self.context_caps
         with self.lock:
-            old = self.context_caps.get((model, backend))
+            old = caps.get((model, backend))
             if old and old <= cap:
                 return old
-            self.context_caps[(model, backend)] = cap
+            caps[(model, backend)] = cap
             if self.profile is not None and self.profile_key and self.profile_key[0] == model:
                 self.profile = dict(self.profile, max_context_tokens=min(self.profile["max_context_tokens"], cap))
-        self._event(f"{model}: the model server refused a {tokens}-token prompt for lack of memory; "
-                    f"context limit lowered to {cap} tokens until the next restart", "warn")
+        if gpu_oom:
+            self._event(f"{model}: the GPU ran out of memory on a {tokens}-token prompt; context limit lowered to "
+                        f"{cap} tokens (until this server restarts)", "warn")
+        else:
+            self._event(f"{model}: the model server refused a {tokens}-token prompt for lack of memory; "
+                        f"context limit lowered to {cap} tokens until the next restart", "warn")
         return cap
 
     def reset_prefix_cache(self):
@@ -950,6 +1052,7 @@ class ModelManager:
             proc, self.proc = self.proc, None
         if proc is None:
             return
+        perf.resume()  # a paused (throttled) process can't act on SIGTERM
         for sig, wait in ((signal.SIGTERM, 15), (signal.SIGKILL, 10)):
             try:
                 os.killpg(proc.pid, sig)
@@ -1015,9 +1118,14 @@ class ModelManager:
             return d
         return None
 
+    def needs_vlm(self, model):
+        """The model must run on mlx_vlm.server even for text: it has a drafter, or mlx-lm can't load it."""
+        return bool(self.configured_drafter(model)) or (os.path.exists(VISION_SERVER_BIN) and not lm_can_load(model))
+
     def backend_for(self, model, vision=False):
-        """lm = mlx_lm.server; vlm = mlx_vlm.server (needed for images, and for speculative decoding)."""
-        return "vlm" if vision or self.configured_drafter(model) else "lm"
+        """lm = mlx_lm.server; vlm = mlx_vlm.server (needed for images, for speculative decoding, and for
+        architectures only mlx-vlm knows)."""
+        return "vlm" if vision or self.needs_vlm(model) else "lm"
 
     def supports_vision(self, model):
         """Whether the model has a vision encoder (its config.json has a vision_config)."""
@@ -1175,15 +1283,22 @@ class ModelManager:
                     self.state = "stopped"
                     self.current_model = None
                     self.current_backend = None
-                    if backend == "vlm":
+                    if backend == "vlm" and not self.needs_vlm(model):
                         self.desired_backend = "lm"  # don't keep retrying a vision server that can't start
                     self.fail_count += 1
                     fails = self.fail_count
                     self.cond.notify_all()
                 if fails >= 3 and self.desired_model is not None:
-                    # Repeated failures to even start usually mean memory trouble: back off on limits.
-                    safety = self.astate.degrade()
-                    self._event(f"{fails} failed starts in a row; reducing memory limits (safety={safety})", kind="degrade")
+                    if _looks_like_memory_trouble(str(e) + "\n" + _log_tail(CHILD_LOG_PATH)):
+                        # Repeated failures to even start for lack of memory: back off on limits.
+                        safety = self.astate.degrade()
+                        self._event(f"{fails} failed starts in a row; reducing memory limits (safety={safety})",
+                                    kind="degrade")
+                    elif fails == 3:
+                        # A setting or software problem (e.g. an option this model doesn't support): lowering the
+                        # memory limits would not help and would stay saved. Say what is wrong instead.
+                        self._event(f"{model} keeps failing to start (not a memory problem): {str(e)[:300]}",
+                                    kind="error")
 
     def restart(self, reason, epoch=None, oom=False, crash=True, retry=False, kind=None):
         """Begin a background (re)start of the desired model. Idempotent per incident: a request
@@ -1401,7 +1516,7 @@ class ModelManager:
             self.restart(f"no output for {int(now - last_seen)}s during a request", epoch=epoch)
             return
         if (self.current_backend == "vlm" and not busy and idle > VISION_IDLE_SECONDS
-                and not self.configured_drafter(self.current_model or "")):
+                and not self.needs_vlm(self.current_model or "")):
             # Back to mlx_lm.server: it is the proven text path and releases the vision server's memory.
             with self.lock:
                 self.desired_backend = "lm"
@@ -1550,10 +1665,266 @@ class ModelManager:
 manager = ModelManager()
 
 
+_BIN_KEYS = ("server_bin", "vision_server_bin")
+
+
+def _runtime_healthy():
+    """For the check after a runtime update: (True, note) | (False, reason) | (None, reason) = not yet."""
+    st = manager.status()
+    if st["desired_model"] is None:
+        return True, "no model loaded: only checked that the new version starts"
+    if st["state"] != "ready":
+        if manager.fail_count >= 2:
+            return False, f"fatal: {st['desired_model']} failed to start with the new version ({st.get('last_event') or ''})"[:300]
+        return None, "the model did not become ready in time"
+    comp = companions.status()
+    failed = [c["id"] for c in comp if c["state"] == "failed"]
+    if failed:
+        return False, "fatal: companion model failed to start: " + ", ".join(failed)
+    if any(c["state"] != "ready" for c in comp):
+        return None, "companion models did not become ready in time"
+    try:
+        req = urllib.request.Request(
+            f"{UPSTREAM}/v1/chat/completions",
+            data=json.dumps({"model": st["current_model"], "messages": [{"role": "user", "content": "Say OK."}],
+                             "max_tokens": 8}).encode(), headers={"Content-Type": "application/json"}, method="POST")
+        with urllib.request.urlopen(req, timeout=CANARY_TIMEOUT) as resp:
+            if "choices" not in json.loads(resp.read()):
+                return None, "the model's answer had no choices"
+    except Exception as e:  # noqa: BLE001
+        return None, f"test request failed: {e}"[:300]
+    return True, f"{st['current_model']} answered on {st['backend']}"
+
+
+def _uninstall_args(items=()):
+    return ([sys.executable, os.path.join(HERE, "uninstall.py"), "--label", LAUNCHD_LABEL, "--data-dir", DATA_DIR,
+             "--log-dir", LOG_DIR, "--folder-path", HERE] + (["--uv", UV_BIN] if UV_BIN else [])
+            + ["--" + i for i in items])
+
+
+def _uninstall_plan():
+    out = subprocess.run(_uninstall_args() + ["--plan"], capture_output=True, text=True, timeout=120)
+    return json.loads(out.stdout)
+
+
+def _run_uninstall(items):
+    time.sleep(0.5)  # let the answer go out
+    manager._event("uninstalling LocalLLMServer: " + ", ".join(["service"] + list(items)), kind="stop")
+    manager.shutdown()
+    companions.shutdown()
+    log = open(os.path.join(tempfile.gettempdir(), "localllmserver-uninstall.log"), "w")
+    # Its own session: it outlives this server, which it stops (launchd bootout, then this process).
+    subprocess.Popen(_uninstall_args(items) + ["--pid", str(os.getpid()), "--delay", "1"], stdout=log,
+                     stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, start_new_session=True, cwd="/")
+
+
+class ServerUpdater:
+    """Updates this server's own files (server_update.py does the file work and the guard)."""
+
+    def __init__(self):
+        self.path = os.path.join(DATA_DIR, "server_update.json")
+        self.backups = os.path.join(DATA_DIR, "server-backups")
+        self.running = False
+        self.phase = None
+        self.error = None
+
+    def state(self):
+        s = server_update._load(self.path)
+        for k, v in (("history", []), ("failed", []), ("latest", None), ("pending", None)):
+            s.setdefault(k, v)
+        return s
+
+    def _save(self, s):
+        os.makedirs(DATA_DIR, exist_ok=True)
+        server_update._save(self.path, s)
+
+    def status(self):
+        s = self.state()
+        latest = s.get("latest") or {}
+        return {"version": VERSION, "repo": server_update.repo_name(SERVER_UPDATE_REPO) or SERVER_UPDATE_REPO or None, "latest": latest.get("version"),
+                "source": latest.get("source"), "notes": latest.get("notes"),
+                "update": server_update.is_newer(latest.get("version"), VERSION), "last_check": s.get("last_check"),
+                "check_error": s.get("check_error"), "running": self.running, "phase": self.phase, "error": self.error,
+                "pending": bool(s.get("pending")), "failed": s["failed"],
+                "history": list(reversed(s["history"][-10:])), "folder": HERE}
+
+    def check(self):
+        s = self.state()
+        if not SERVER_UPDATE_REPO:
+            return s
+        try:
+            s["latest"] = server_update.latest_on_github(SERVER_UPDATE_REPO, GITHUB_API_URL)
+            s["check_error"] = None
+        except Exception as e:  # noqa: BLE001
+            s["check_error"] = str(e)[:300]
+        s["last_check"] = int(time.time())
+        self._save(s)
+        return s
+
+    def start(self, zip_bytes=None, source=None):
+        """Update from GitHub (zip_bytes None) or from an uploaded .zip, in the background."""
+        if self.running or self.state().get("pending"):
+            return False, "An update is already running."
+        if zip_bytes is None and not SERVER_UPDATE_REPO:
+            return False, "No GitHub repository is set (setting server_update_repo). You can update from a .zip instead."
+        self.running, self.phase, self.error = True, "starting", None
+        threading.Thread(target=self._run, args=(zip_bytes, source), daemon=True, name="server-update").start()
+        return True, "Update started."
+
+    def _run(self, zip_bytes, source):
+        tmp = tempfile.mkdtemp(prefix="llmsrv-update-")
+        try:
+            if zip_bytes is None:
+                self.phase = "looking for the newest version"
+                latest = self.check().get("latest") or {}
+                if not server_update.is_newer(latest.get("version"), VERSION):
+                    self.phase = None
+                    self.error = f"Already up to date ({VERSION})."
+                    return
+                self.phase = f"downloading {latest['version']}"
+                zip_bytes = server_update._get(latest["zip_url"], timeout=120, accept="application/zip")
+                source = f"GitHub {SERVER_UPDATE_REPO} ({latest.get('source')})"
+            self.phase = "checking the new files"
+            new = server_update.unpack(zip_bytes, tmp)
+            version = server_update.check_package(new)
+            self.phase = "waiting for running requests to finish"
+            t0 = time.time()
+            while manager.status()["in_flight"] > 0 or gate.waiting > 0:
+                if time.time() - t0 > 1800:
+                    raise RuntimeError("the server stayed busy for 30 minutes; try again later")
+                time.sleep(3)
+            self.phase = "backing up and copying the new files"
+            backup = server_update.backup(HERE, self.backups, VERSION)
+            added = server_update.apply(new, HERE)
+            pid = str(os.getpid())
+            pending = {"id": f"{int(time.time())}-{pid}", "versions": [VERSION, version], "backup": backup,
+                       "added": added, "source": source, "started": int(time.time())}
+            s = self.state()
+            s["pending"] = pending
+            self._save(s)
+            # The guard runs from the backup (known-good code) and restores it if the new version never gets healthy.
+            subprocess.Popen([sys.executable, os.path.join(backup, "server_update.py"), "--guard", "--state", self.path,
+                              "--id", pending["id"], "--folder", HERE, "--backup", backup, "--label", LAUNCHD_LABEL,
+                              "--pid", pid, "--timeout", str(RUNTIME_VERIFY_SECONDS + min(300, RUNTIME_VERIFY_SECONDS))],
+                             start_new_session=True, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, cwd="/")
+            manager._event(f"server update: {VERSION} → {version} ({source}); restarting", kind="load")
+            self.phase = "restarting"
+            _restart_self()
+        except Exception as e:  # noqa: BLE001
+            self.error = str(e)[:400]
+            manager._event(f"server update failed before anything changed: {self.error}", kind="error")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+            self.running = False
+            if self.phase != "restarting":
+                self.phase = None
+
+    def resume(self):
+        if self.state().get("pending"):
+            self.running, self.phase = True, "checking the new version"
+            threading.Thread(target=self._verify, daemon=True, name="server-verify").start()
+
+    def _verify(self):
+        s = self.state()
+        p = s["pending"]
+        deadline = time.time() + RUNTIME_VERIFY_SECONDS
+        ok, why = None, "the model did not become ready in time"
+        while time.time() < deadline:
+            ok, w = _runtime_healthy()
+            why = w or why
+            if ok or (ok is False and why.startswith("fatal:")):
+                break
+            time.sleep(5)
+        s = self.state()
+        if not s.get("pending") or s["pending"].get("id") != p["id"]:
+            self.running, self.phase = False, None
+            return  # the guard already handled it
+        s["pending"] = None
+        if ok:
+            s["history"].append({"time": int(time.time()), "result": "ok", "versions": p["versions"],
+                                 "note": p.get("source") or ""})
+            self._save(s)
+            server_update.prune_backups(self.backups)
+            manager._event(f"server updated: {p['versions'][0]} → {p['versions'][1]}", kind="ready")
+            self.running, self.phase = False, None
+            return
+        server_update.restore(p["backup"], HERE, p.get("added") or [])
+        s["history"].append({"time": int(time.time()), "result": "rolled back", "versions": p["versions"], "note": why})
+        if p["versions"][1] not in s["failed"]:
+            s["failed"].append(p["versions"][1])
+        self._save(s)
+        manager._event(f"server update rolled back ({why}): back to {p['versions'][0]}", kind="error")
+        self.phase = "rolling back"
+        _restart_self()
+
+
+server_updater = ServerUpdater()
+
+
+def _child_pid():
+    proc = manager.proc
+    return proc.pid if proc is not None and proc.poll() is None else None
+
+
+perf = performance.Performance(
+    os.path.join(DATA_DIR, "performance.json"), PERFORMANCE_MODE, POWER_SAVE_DUTY_PCT, THROTTLE_DUTY_PCT,
+    AUTO_IDLE_SECONDS, hooks={"child_pid": _child_pid, "busy": lambda: manager.in_flight > 0,
+                              "event": lambda text: manager._event(text, kind="info")},
+    throttle_hold_seconds=THROTTLE_HOLD_SECONDS, balanced_duty_pct=BALANCED_DUTY_PCT)
+
+
+def _set_runtime_mode(mode):
+    global RUNTIME_UPDATES
+    settings_registry.write_config(CONFIG_PATH, {"runtime_updates": mode})
+    _CONFIG["runtime_updates"] = mode  # applies now: no restart needed
+    RUNTIME_UPDATES = mode
+
+
+updater = runtime_update.Updater(
+    os.path.join(DATA_DIR, "runtime_update.json"), os.path.join(DATA_DIR, "runtimes"), UV_BIN, PYPI_URL,
+    hooks={
+        "current_bins": lambda: {"mlx-lm": MLX_SERVER_BIN, "mlx-vlm": VISION_SERVER_BIN},
+        "config_values": lambda: {k: _CONFIG.get(k) for k in _BIN_KEYS},
+        "env_locked": lambda: [k for k in _BIN_KEYS if os.environ.get("LLM_SERVER_" + k.upper())],
+        "write_config": lambda changes: settings_registry.write_config(CONFIG_PATH, changes),
+        "restart": lambda: _restart_self(),
+        "event": lambda text, kind: manager._event(text, kind=kind),
+        "busy": lambda: manager.status()["in_flight"] > 0 or gate.waiting > 0,
+        "healthy": _runtime_healthy,
+        "mode": lambda: RUNTIME_UPDATES,
+    }, verify_timeout=RUNTIME_VERIFY_SECONDS)
+
+
+def _runtime_daily():
+    try:
+        updater.daily()
+    except Exception as e:  # noqa: BLE001
+        manager._log(f"runtime update check error: {e}")
+    if SERVER_UPDATE_REPO and RUNTIME_UPDATES != "off":
+        try:
+            s = server_updater.check()
+            v = (s.get("latest") or {}).get("version")
+            if server_update.is_newer(v, VERSION) and s.get("notified") != v:
+                s["notified"] = v
+                server_updater._save(s)
+                manager._event(f"server update available: {VERSION} → {v} (Dashboard → Server version → Update now)",
+                               kind="info")
+        except Exception as e:  # noqa: BLE001
+            manager._log(f"server update check error: {e}")
+
+
 def daily_scheduler():
     last_triggered = None
+    last_runtime = None
+    if RUNTIME_UPDATES != "off" and time.time() - (updater.state.get("last_check") or 0) > 86400:
+        # first start, or the Mac was off at check time: look once (no install outside the daily window)
+        threading.Timer(60, lambda: updater.check() if not updater.running else None).start()
     while True:
         now = datetime.datetime.now()
+        if now.hour == RUNTIME_UPDATE_HOUR and last_runtime != now.date():
+            last_runtime = now.date()
+            threading.Thread(target=_runtime_daily, daemon=True, name="runtime-daily").start()
         due = now.replace(hour=DAILY_RESTART_HOUR, minute=DAILY_RESTART_MINUTE, second=0, microsecond=0)
         # A 5-minute window, not the exact minute: a busy machine or a Mac waking from sleep still gets its reload.
         if due <= now < due + datetime.timedelta(minutes=5):
@@ -1627,6 +1998,20 @@ class ProxyHandler(BaseHTTPRequestHandler):
                                    "type": "authentication_error", "code": "invalid_api_key"}},
                    {"WWW-Authenticate": "Bearer"})
         return False
+
+    _TAG_CHARS = re.compile(r"[^A-Za-z0-9._@:+-]+")
+
+    def _caller_label(self):
+        """Who sent the request, for the dashboard: the API key's label, else the caller's IP. A router such as
+        LocalLLMProxy sends the real client's tag in X-Client; it is shown first: "jira-bot via 192.168.1.9".
+        Only a label for statistics: access and limits still go by the API key, so a made-up tag can't gain anything
+        (and "via ..." always shows where it really came from)."""
+        base = getattr(self, "_key_label", None) or (self.client_address[0] if self.client_address else None)
+        tag = (self.headers.get("X-Client") or self.headers.get("X-Client-Tag") or "").strip()
+        tag = self._TAG_CHARS.sub("-", tag).strip("-")[:48]
+        if not tag or tag == base:
+            return base
+        return f"{tag} via {base}" if base else tag
 
     def _needs_key(self, method):
         route = urlparse(self.path).path
@@ -1748,6 +2133,18 @@ class ProxyHandler(BaseHTTPRequestHandler):
         if self.path == "/admin/settings":
             self._json(200, settings_view(editable=self._is_local()))
             return
+        if self.path == "/admin/uninstall":
+            self._json(200, {"items": _uninstall_plan(), "editable": self._is_local()})
+            return
+        if self.path == "/admin/runtime":
+            self._json(200, dict(updater.status(), editable=self._is_local(), update_hour=RUNTIME_UPDATE_HOUR))
+            return
+        if self.path == "/admin/performance":
+            self._json(200, dict(perf.status(), editable=self._is_local() or not API_KEYS))
+            return
+        if self.path == "/admin/server":
+            self._json(200, dict(server_updater.status(), editable=self._is_local()))
+            return
         if self.path == "/admin/connect":
             self._json(200, connect_info())
             return
@@ -1769,6 +2166,8 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 "single_stream": bool(st["current_model"] and manager.drafter(st["current_model"])),
                 "serving_mode": st["serving_mode"], "serving_mode_pending": st["serving_mode_pending"],
                 "serving_modes": st["serving_modes"],
+                # e.g. "throttle" or "power_save": a router may prefer another machine while this Mac is held back
+                "performance": perf.status()["effective"],
                 "models": [{"id": m["id"], "vision": m["vision"], "size_bytes": m["size_bytes"],
                             "default": m["default"], "aliases": m["aliases"],
                             "resident": m["id"] in companions.items,
@@ -1851,6 +2250,103 @@ class ProxyHandler(BaseHTTPRequestHandler):
         manager._event("settings changed: " + ", ".join(sorted(changes)) + " (restart to apply)", kind="info")
         self._json(200, dict(settings_view(editable=True), ok=True))
 
+    def _uninstall(self):
+        """POST /admin/uninstall {"items": ["data", "logs", "models", "tools", "folder"], "confirm": "UNINSTALL"}.
+        Only from this Mac. Stops the models, then hands over to uninstall.py, which stops this server too."""
+        if not self._is_local():
+            self._json(403, {"ok": False, "error": "Uninstalling is only allowed from this Mac itself."})
+            return
+        length = int(self.headers.get("Content-Length", 0))
+        try:
+            body = json.loads(self.rfile.read(length) if length else b"{}") or {}
+        except ValueError:
+            self._json(400, {"ok": False, "error": "invalid JSON"})
+            return
+        if body.get("confirm") != "UNINSTALL":
+            self._json(400, {"ok": False, "error": 'Type UNINSTALL to confirm.'})
+            return
+        items = [i for i in (body.get("items") or []) if i in ("data", "logs", "models", "tools", "folder")]
+        self._json(200, {"ok": True, "items": ["service"] + items,
+                         "message": "Uninstalling. The server stops in a few seconds; this page will stop working."})
+        threading.Thread(target=_run_uninstall, args=(items,), daemon=True).start()
+
+    def _performance_admin(self):
+        """POST /admin/performance {"mode": "max|balanced|power_save|auto"} or {"throttle_minutes": N} (0 = stop)."""
+        length = int(self.headers.get("Content-Length", 0))
+        try:
+            body = json.loads(self.rfile.read(length) if length else b"{}") or {}
+            if "mode" in body:
+                perf.set_mode(body["mode"])
+            if "throttle_minutes" in body:
+                minutes = float(body["throttle_minutes"])
+                if not 0 <= minutes <= 24 * 60:
+                    raise ValueError("throttle_minutes must be between 0 and 1440")
+                perf.throttle(minutes)
+        except (ValueError, TypeError) as e:
+            self._json(400, {"ok": False, "error": str(e)})
+            return
+        self._json(200, dict(perf.status(), ok=True, editable=True))
+
+    def _server_admin(self, action):
+        """POST /admin/server/{check|update|upload}: update this server. upload: the body is a project .zip."""
+        if not self._is_local():
+            self._json(403, {"ok": False, "error": "The server can only be updated from this Mac itself."})
+            return
+        length = int(self.headers.get("Content-Length", 0))
+        if length > 100 * 1024 * 1024:
+            self._json(413, {"ok": False, "error": "That file is too big to be a LocalLLMServer .zip."})
+            return
+        data = self.rfile.read(length) if length else b""
+        if action == "check":
+            server_updater.check()
+        elif action in ("update", "upload"):
+            if action == "upload" and not data.startswith(b"PK"):
+                self._json(400, {"ok": False, "error": "Choose a .zip file of LocalLLMServer."})
+                return
+            ok, msg = server_updater.start(data if action == "upload" else None,
+                                           source="uploaded .zip" if action == "upload" else None)
+            if not ok:
+                self._json(409, {"ok": False, "error": msg})
+                return
+        else:
+            self._json(404, {"ok": False, "error": f"unknown action '{action}'"})
+            return
+        self._json(200, dict(server_updater.status(), ok=True, editable=True))
+
+    def _runtime_admin(self, action):
+        """POST /admin/runtime/{check|update|mode}: runtime updates. Only from this Mac (like settings)."""
+        if not self._is_local():
+            self._json(403, {"ok": False, "error": "Runtime updates can only be managed from this Mac itself."})
+            return
+        length = int(self.headers.get("Content-Length", 0))
+        try:
+            body = json.loads(self.rfile.read(length) if length else b"{}") or {}
+        except ValueError:
+            self._json(400, {"ok": False, "error": "invalid JSON"})
+            return
+        if action == "check":
+            updater.check()
+        elif action == "update":
+            ok, msg = updater.start_update(auto=False)
+            if not ok:
+                self._json(409, {"ok": False, "error": msg})
+                return
+            manager._event("runtime update started from the dashboard", kind="load")
+        elif action == "mode":
+            mode = body.get("mode")
+            if mode not in ("off", "notify", "auto"):
+                self._json(400, {"ok": False, "error": 'mode must be "off", "notify" or "auto"'})
+                return
+            if os.environ.get("LLM_SERVER_RUNTIME_UPDATES"):
+                self._json(409, {"ok": False, "error": "Set by the environment variable LLM_SERVER_RUNTIME_UPDATES."})
+                return
+            _set_runtime_mode(mode)
+            manager._event(f"runtime updates: {mode}", kind="info")
+        else:
+            self._json(404, {"ok": False, "error": f"unknown action '{action}'"})
+            return
+        self._json(200, dict(updater.status(), ok=True, editable=True, update_hour=RUNTIME_UPDATE_HOUR))
+
     def _model_admin(self, action):
         """POST /admin/models/{download|default|enable|disable|delete} with {"model": "<repo id>"}."""
         length = int(self.headers.get("Content-Length", 0))
@@ -1909,6 +2405,18 @@ class ProxyHandler(BaseHTTPRequestHandler):
             return
         if self.path in ("/admin/settings", "/admin/restart_server"):
             self._settings_admin()
+            return
+        if self.path == "/admin/uninstall":
+            self._uninstall()
+            return
+        if self.path.startswith("/admin/runtime/"):
+            self._runtime_admin(self.path[len("/admin/runtime/"):])
+            return
+        if self.path == "/admin/performance":
+            self._performance_admin()
+            return
+        if self.path.startswith("/admin/server/"):
+            self._server_admin(self.path[len("/admin/server/"):])
             return
         if self.path == "/admin/stop":
             manager.manual_stop()
@@ -2225,7 +2733,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
         if is_completion:
             self._rec = {"model": requested_model or "unknown", "prompt": 0, "completion": 0, "status": "error",
                          "queue_ms": 0, "attempts": 0, "stream": False, "estimated": False,
-                         "client": getattr(self, "_key_label", None) or (self.client_address[0] if self.client_address else None),
+                         "client": self._caller_label(),
                          "backend": "remote" if remote else ("companion" if companion else None)}
 
         # ---- remote models: single pass-through, the remote machine manages itself
@@ -2426,7 +2934,8 @@ class ProxyHandler(BaseHTTPRequestHandler):
         # A model with a drafter runs one request at a time (speculative decoding doesn't batch). Its callers wait
         # in our own line (visible as "queued", cheap to leave) instead of being handed to the model server, where
         # a second request would sit invisibly behind the first.
-        if REJECT_WHEN_BUSY and not manager.drafter(requested_model):
+        # In the gentler performance modes requests wait in line (never a "busy" answer): see performance.py.
+        if REJECT_WHEN_BUSY and not manager.drafter(requested_model) and not perf.effective()["serial"]:
             # Admit by capacity: several small requests may run together, a big one runs alone.
             # A caller that doesn't fit is told so right away instead of waiting (possibly many
             # minutes) behind a long request.
@@ -2474,11 +2983,17 @@ class ProxyHandler(BaseHTTPRequestHandler):
                             extra["thinking_budget"] = budget
                     if extra:
                         send = json.dumps(dict(body_json, **extra)).encode()
+                try:
+                    turn = perf.before_request(abort=lambda: client_gone(self.connection))
+                except TimeoutError:
+                    rec["status"] = "client_gone"
+                    return
                 epoch = manager.mark_start()
                 try:
                     outcome = self._proxy_once(UPSTREAM, method, send, track=manager.touch, epoch=epoch)
                 finally:
                     manager.mark_done()
+                    perf.after_request(turn)
                 kind = outcome[0]
                 if self._client_left and kind != "done":
                     rec["status"] = "client_gone"  # nobody is waiting: no retry, and never count it as a failure
@@ -2496,12 +3011,19 @@ class ProxyHandler(BaseHTTPRequestHandler):
                     # apps, fragmentation). Lower the limit, shorten the conversation, and try once more.
                     sent = int(rec.get("prompt") or 0)
                     backend = manager.current_backend
+                    gpu_oom = _is_metal_oom(outcome[1])
+                    if gpu_oom:
+                        # The GPU ran out of memory mid-prompt: start the model server afresh (no crash counted,
+                        # nothing else is running: a long prompt runs alone) before anything is sent to it again.
+                        manager.note_context_refusal(requested_model, backend, sent, gpu_oom=True)
+                        manager.restart("GPU out of memory on a long prompt", epoch=epoch, crash=False, kind="oom")
                     if body_json is None or refusals >= 1:
                         limit = manager.get_profile(requested_model)["max_context_tokens"]
                         self._context_error(mlx_profile.context_exceeded_message(limit, sent))
                         return
                     refusals += 1
-                    manager.note_context_refusal(requested_model, backend, sent)
+                    if not gpu_oom:
+                        manager.note_context_refusal(requested_model, backend, sent)
                     ok, info = self._fit_to_context(body_json, requested_model)
                     if not ok:
                         self._context_error(info)
@@ -2753,8 +3275,11 @@ if __name__ == "__main__":
     signal.signal(signal.SIGTERM, _graceful_exit)
     signal.signal(signal.SIGINT, _graceful_exit)
     store.log_event("start", "proxy started")
+    _lm_model_types()  # once, before the lock-holding code paths ask which backend a model needs
     manager.start(catalog.default())
     companions.start()
+    updater.resume()  # just switched to a new mlx-lm / mlx-vlm? check it, roll back if it fails
+    server_updater.resume()  # just updated this server's own files? same
     threading.Thread(target=daily_scheduler, daemon=True).start()
     server = ProxyServer((LISTEN_HOST, LISTEN_PORT), ProxyHandler)
     server.serve_forever()

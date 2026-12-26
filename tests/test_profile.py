@@ -39,7 +39,8 @@ class TestBudget(unittest.TestCase):
         big, small = p.compute_profile(M5, MODEL), p.compute_profile(M1, MODEL)
         self.assertGreater(big["max_context_tokens"], 200000)
         self.assertGreater(big["prompt_cache_bytes"], 4 * small["prompt_cache_bytes"])
-        self.assertEqual(big["prefill_step_size"], 2048)
+        self.assertEqual(big["prefill_step_size"], 512)  # ~256k context: small chunks (see PREFILL_TOKEN_PAIRS)
+        self.assertEqual(p.compute_profile(M5, dict(MODEL, max_context=32768))["prefill_step_size"], 2048)
 
     def test_safety_factor_shrinks_limits(self):
         a, b = p.compute_profile(M1, MODEL, 1.0), p.compute_profile(M1, MODEL, 0.5)
@@ -53,6 +54,17 @@ class TestBudget(unittest.TestCase):
 
     def test_weights_guess_from_model_name(self):
         self.assertAlmostEqual(p._guess_weights_from_name("x/Foo-27B-4bit", 0) / GiB, 27e9 * 0.5 * 1.08 / GiB, places=1)
+
+
+    def test_long_context_gets_smaller_prompt_chunks(self):
+        hw = {"gpu_limit": int(55.7 * GiB)}
+        # Qwen4-35B-A3B 6-bit (hybrid: 20 KB KV per token): ~210k context, so 512-token chunks (measured safe)
+        qwen4 = {"weights_bytes": 46028786415, "kv_bytes_per_token": 20480, "max_context": 1048576}
+        prof = p.compute_profile(hw, qwen4, apc=True)
+        self.assertGreater(prof["max_context_tokens"], 200000)
+        self.assertEqual(prof["prefill_step_size"], 512)
+        short = dict(qwen4, max_context=32768)
+        self.assertEqual(p.compute_profile(hw, short, apc=True)["prefill_step_size"], 1024)
 
 
 class TestRequestClamp(unittest.TestCase):
