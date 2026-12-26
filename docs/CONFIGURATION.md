@@ -119,6 +119,28 @@ shows every setting with its current value and where it came from, and can edit 
 | `backoff_cap` | `300` | Longest wait (s) between restarts after repeated crashes. *(advanced)* |
 | `supervise_interval` | `3.0` | Watchdog tick in seconds. *(advanced)* |
 
+## Performance modes
+
+| Key | Default | Meaning |
+|---|---|---|
+| `performance_mode` | `"max"` | How much of the Mac the model may use. max: everything. balanced: about 60% speed (paused part of every second), one request at a time. power_save: background priority, your own apps always go first (about 40%). auto: max while you are away, balanced while you use the Mac. The dashboard's choice (saved in performance.json) wins. |
+| `balanced_duty_pct` | `70` | Balanced: share of time (%) the model may run while it answers (it is paused the rest). *(advanced)* |
+| `power_save_duty_pct` | `100` | Power save: share of time (%) the model may run while it answers, on top of background priority (100 = only background priority, about 40% of max speed on an M5 Pro). *(advanced)* |
+| `throttle_duty_pct` | `25` | "Give me my Mac back" (throttle): share of time (%) the model may run while it answers. *(advanced)* |
+| `throttle_hold_seconds` | `300` | Throttle: a new request waits up to this long (s) for the throttle to end before it is answered (slowly). Keep it below your apps' timeouts. 0 = answer at once, slowly. *(advanced)* |
+| `auto_idle_seconds` | `120` | Auto mode: no keyboard or mouse input for this long counts as away (full speed). *(advanced)* |
+
+## Runtime updates (mlx-lm, mlx-vlm)
+
+| Key | Default | Meaning |
+|---|---|---|
+| `runtime_updates` | `"notify"` | New mlx-lm / mlx-vlm releases. notify: check daily and show them on the dashboard (one click to update). auto: also install them in the daily window. Each update is installed next to the current version, checked with the loaded model and rolled back by itself if that check fails. |
+| `runtime_update_hour` | `4` | Hour (local time) of the daily check (and, in auto mode, the update). Pick a quiet hour. *(advanced)* |
+| `runtime_verify_seconds` | `1200` | After switching to a new version, how long the model may take to load and answer before it is rolled back. *(advanced)* |
+| `server_update_repo` | `""` | GitHub repository this server's new versions come from: its link (https://github.com/owner/name) or "owner/name". Empty = none (you can still update from a .zip on the dashboard). Checked daily; you choose when to update. |
+| `github_api_url` | `"https://api.github.com"` | GitHub API address (tests only). *(advanced)* |
+| `pypi_url` | `"https://pypi.org/pypi/{package}/json"` | Where new versions are looked up (tests only). *(advanced)* |
+
 ## Paths & binaries
 
 | Key | Default | Meaning |
@@ -130,3 +152,5 @@ shows every setting with its current value and where it came from, and can edit 
 | `vision_server_bin` | *(depends on the Mac)* | mlx_vlm.server executable. *(advanced)* |
 | `mlx_python` | *(depends on the Mac)* | Python that has mlx installed (default: from server_bin's shebang). *(advanced)* |
 | `downloader` | *(depends on the Mac)* | Command used for model downloads (tests only). *(advanced)* |
+| `launchd_label` | `"com.localllm.server"` | Name of the background service (launchd) that keeps this server running; used by Uninstall. *(advanced)* |
+| `uv_bin` | *(depends on the Mac)* | uv executable used for runtime updates (default: found on PATH / ~/.local/bin). *(advanced)* |

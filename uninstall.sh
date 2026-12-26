@@ -1,13 +1,17 @@
 #!/bin/bash
-# Stop and remove the LocalLLMServer service. Keeps your models (~/.cache/huggingface), usage history
-# (~/Library/Application Support/LocalLLMServer), logs and this folder. Add --purge to delete history + logs.
+# Remove LocalLLMServer from this Mac (see uninstall.py for details).
+#   ./uninstall.sh            stop the server and remove its background service (keeps models, history, this folder)
+#   ./uninstall.sh --purge    also delete usage history, logs and installed runtime versions
+#   ./uninstall.sh --all      also delete downloaded models, the mlx-lm / mlx-vlm tools and this folder
+# Or pick items: --data --logs --models --tools --folder. Easiest: double-click "Uninstall LLM Server.command".
 set -euo pipefail
-LABEL=com.localllm.server
-launchctl bootout "gui/$(id -u)/$LABEL" 2>/dev/null && echo ">> service stopped" || echo ">> service was not running"
-rm -f "$HOME/Library/LaunchAgents/$LABEL.plist"
-if [ "${1:-}" = "--purge" ]; then
-  rm -rf "$HOME/Library/Application Support/LocalLLMServer" "$HOME/Library/Logs/LocalLLMServer"
-  echo ">> usage history and logs deleted"
-fi
-echo ">> done. Models are still in ~/.cache/huggingface (delete them from the dashboard before uninstalling, or by hand)."
-echo "   The MLX tools stay installed too: uv tool uninstall mlx-lm mlx-vlm"
+DIR="$(cd "$(dirname "$0")" && pwd)"
+ARGS=()
+for a in "$@"; do
+  case "$a" in
+    --purge) ARGS+=(--data --logs) ;;
+    -h|--help) sed -n '2,6p' "$0"; exit 0 ;;
+    *) ARGS+=("$a") ;;
+  esac
+done
+exec /usr/bin/python3 "$DIR/uninstall.py" ${ARGS[@]+"${ARGS[@]}"}

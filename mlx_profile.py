@@ -142,6 +142,18 @@ def inspect_model(model_id, gpu_limit=0):
     return info
 
 
+def model_type(model_id):
+    """The architecture name in the model's config.json ("qwen4_moe", "llama", ...), or None."""
+    d = find_model_dir(model_id)
+    if not d:
+        return None
+    try:
+        with open(os.path.join(d, "config.json")) as f:
+            return json.load(f).get("model_type") or None
+    except (OSError, ValueError, AttributeError):
+        return None
+
+
 def is_vision_model(model_id):
     """True if the model ships a vision encoder (config.json has a vision_config)."""
     d = find_model_dir(model_id)
@@ -202,6 +214,9 @@ APC_MARGIN_BYTES = int(1.5 * GiB)  # Python, activations, Metal buffers next to 
 APC_REUSE_FACTOR = 5  # measured: every turn reused at 62k, not at 70k (8-bit Qwen3.8-27B, 64 GB)
 
 
+PREFILL_TOKEN_PAIRS = 128 * 1024 * 1024  # most (prefill chunk x context limit) allowed: 512 x 256k
+
+
 def kv_bits_factor(kv_bits):
     """KV-cache size relative to fp16 when quantized to `kv_bits` (group 64: scale + bias per group)."""
     try:
@@ -245,6 +260,11 @@ def compute_profile(hw, model, safety=1.0, apc=False, kv_bits=0, extra_bytes=0, 
         reuse = 0
     ctx = max(2048, (ctx // 1024) * 1024)
     prefill = 512 if usable < 8 * GiB else 1024 if usable < 16 * GiB else 2048
+    # Long contexts need smaller prompt chunks: working memory per chunk grows with chunk x context. Measured on an
+    # M5 Pro 64 GB, Qwen4-35B-A3B 6-bit, 230k-token prompt: chunk 2048 ran the GPU out of memory, 512 worked
+    # (and cost only ~4% reading speed at 120k).
+    while prefill > 256 and prefill * ctx > PREFILL_TOKEN_PAIRS:
+        prefill //= 2
     return {
         "max_context_tokens": ctx,
         "prompt_cache_bytes": cache,

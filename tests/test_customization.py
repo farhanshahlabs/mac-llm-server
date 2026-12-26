@@ -89,6 +89,21 @@ class TestApiKeys(ConfigCase):
         self.assertEqual(status, 400)
 
 
+class TestClientTags(ProxyCase):
+    def test_a_routers_client_tag_is_shown_with_where_it_came_from(self):
+        self.start()
+        conn = http.client.HTTPConnection("127.0.0.1", self.port, timeout=30)
+        body = json.dumps({"messages": [{"role": "user", "content": "hi"}]})
+        for tag in ("jira-bot", "bad tag!<script>", ""):
+            conn.request("POST", "/v1/chat/completions", body=body,
+                         headers={"Content-Type": "application/json", "X-Client": tag})
+            self.assertEqual(conn.getresponse().read() and 200, 200)
+        conn.close()
+        stats = json.loads(self.req("GET", "/api/stats?range=24h")[1])
+        clients = sorted(r["client"] for r in stats["recent"])
+        self.assertEqual(clients, ["127.0.0.1", "bad-tag-script via 127.0.0.1", "jira-bot via 127.0.0.1"])
+
+
 class TestPresetsEndToEnd(ConfigCase):
     config = {"presets": {"terse": {"system_prompt": "Be terse.", "temperature": 0.1, "max_tokens": 77,
                                     "description": "short answers"}}}

@@ -1,5 +1,33 @@
 # Changelog
 
+## 1.4.0 (2026-12)
+
+- **Performance modes** on the dashboard: Max, Balanced (~60% speed), Power save (background priority, ~40%) and
+  Auto (Max while you are away from the Mac, Balanced while you use it). **"Give me my Mac back for N minutes"**
+  throttles the model (~18% speed, new requests held up to 5 minutes) and then returns to the chosen mode. Requests
+  are never refused because of a mode: they wait in line. `/admin/info` reports the mode so a router can prefer
+  another machine.
+- **Long contexts get smaller prompt chunks** (prefill step), so a 230k-token prompt no longer runs the GPU out of
+  memory (measured on Qwen4-35B-A3B 6-bit).
+- **Failed starts** only lower the memory limits when the failure was really about memory; a setting the model
+  doesn't support is reported as an error instead of shrinking every limit.
+
+- **Updates from the dashboard, with automatic rollback:**
+  - **Server version:** update this server from GitHub (`server_update_repo`) or from an uploaded .zip. Files are
+    backed up first and `config.json` is kept; a guard process restores the backup if the new version isn't healthy.
+  - **Runtime:** `mlx-lm` / `mlx-vlm` updates (`runtime_updates`: off / notify / auto, daily at
+    `runtime_update_hour`). Installed side by side, checked with the loaded model, switched back on failure.
+    "Install now" when they are missing.
+- **Uninstall from the dashboard**, from `Uninstall LLM Server.command`, or `uninstall.sh --purge|--all`. You choose
+  what goes (service, history, logs, models, tools, program folder); it never deletes outside those folders.
+- **Easier install:** `Install LLM Server.command` (double-click). The installer installs the Command Line Tools
+  and uv when missing, picks the profile from the Mac's memory, asks before downloading the model, and opens the
+  dashboard. [INSTALL.md](INSTALL.md) explains it step by step.
+- **Models mlx-lm can't load** (e.g. Qwen4 `qwen4_moe` on mlx-lm 0.32) always run on mlx-vlm, also for text.
+- **GPU out of memory on a long prompt** (Metal `kIOGPUCommandBufferCallbackErrorOutOfMemory`): the model server is
+  restarted, the context limit is lowered (kept until the server restarts), and the conversation is compacted and
+  retried. Without auto-compaction the client gets `context_length_exceeded`, so agent tools compact on their own.
+
 ## 1.3.0 (2026-12)
 
 First public release.
@@ -19,6 +47,8 @@ First public release.
   - Optional API keys with labels and per-key requests-per-minute limits.
   - Usage per key label.
   - A "Connect an app" card with snippets (curl, OpenAI SDK, OpenCode, Continue).
+- **Dashboard:** callers behind a router are shown by the client tag it sends (`X-Client`), with where the request
+  came from: `jira-bot via 192.168.1.9`.
 - **Dashboard:** an "All time" range for lifetime stats. Requests are kept forever; health samples are kept 35 days.
 - **Chat:**
   - Markdown with code copy buttons.

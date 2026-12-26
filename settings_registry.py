@@ -25,6 +25,8 @@ GROUPS = [
     ("vision", "Images"),
     ("companions", "Companion models"),
     ("reliability", "Reliability & watchdog"),
+    ("performance", "Performance modes"),
+    ("updates", "Runtime updates (mlx-lm, mlx-vlm)"),
     ("paths", "Paths & binaries"),
 ]
 
@@ -143,6 +145,41 @@ SETTINGS = [
     ("backoff_cap", 300, "int", "reliability", "advanced", "Longest wait (s) between restarts after repeated crashes."),
     ("supervise_interval", 3.0, "float", "reliability", "advanced", "Watchdog tick in seconds."),
 
+    # ---- performance
+    ("performance_mode", "max", "choice:max|balanced|power_save|auto", "performance", "basic",
+     "How much of the Mac the model may use. max: everything. balanced: about 60% speed (paused part of every "
+     "second), one request at a time. power_save: background priority, your own apps always go first (about 40%). auto: max "
+     "while you are away, balanced while you use the Mac. The dashboard's choice (saved in performance.json) wins."),
+    ("balanced_duty_pct", 70, "int", "performance", "advanced",
+     "Balanced: share of time (%) the model may run while it answers (it is paused the rest)."),
+    ("power_save_duty_pct", 100, "int", "performance", "advanced",
+     "Power save: share of time (%) the model may run while it answers, on top of background priority (100 = only "
+     "background priority, about 40% of max speed on an M5 Pro)."),
+    ("throttle_duty_pct", 25, "int", "performance", "advanced",
+     "\"Give me my Mac back\" (throttle): share of time (%) the model may run while it answers."),
+    ("throttle_hold_seconds", 300, "int", "performance", "advanced",
+     "Throttle: a new request waits up to this long (s) for the throttle to end before it is answered (slowly). "
+     "Keep it below your apps' timeouts. 0 = answer at once, slowly."),
+    ("auto_idle_seconds", 120, "int", "performance", "advanced",
+     "Auto mode: no keyboard or mouse input for this long counts as away (full speed)."),
+
+    # ---- runtime updates
+    ("runtime_updates", "notify", "choice:off|notify|auto", "updates", "basic",
+     "New mlx-lm / mlx-vlm releases. notify: check daily and show them on the dashboard (one click to update). "
+     "auto: also install them in the daily window. Each update is installed next to the current version, checked "
+     "with the loaded model and rolled back by itself if that check fails."),
+    ("runtime_update_hour", 4, "int", "updates", "advanced",
+     "Hour (local time) of the daily check (and, in auto mode, the update). Pick a quiet hour."),
+    ("runtime_verify_seconds", 1200, "int", "updates", "advanced",
+     "After switching to a new version, how long the model may take to load and answer before it is rolled back."),
+    ("server_update_repo", "", "str", "updates", "basic",
+     "GitHub repository this server's new versions come from: its link (https://github.com/owner/name) or "
+     '"owner/name". Empty = none (you can still update from a .zip on the dashboard). Checked daily; you choose when '
+     "to update."),
+    ("github_api_url", "https://api.github.com", "str", "updates", "advanced", "GitHub API address (tests only)."),
+    ("pypi_url", "https://pypi.org/pypi/{package}/json", "str", "updates", "advanced",
+     "Where new versions are looked up (tests only)."),
+
     # ---- paths
     ("upstream_port", 8090, "int", "paths", "advanced",
      "Port of the model server this one supervises (this Mac only). Change it if another program needs 8090."),
@@ -153,6 +190,9 @@ SETTINGS = [
     ("vision_server_bin", None, "str", "paths", "advanced", "mlx_vlm.server executable."),
     ("mlx_python", None, "str", "paths", "advanced", "Python that has mlx installed (default: from server_bin's shebang)."),
     ("downloader", None, "str", "paths", "advanced", "Command used for model downloads (tests only)."),
+    ("launchd_label", "com.localllm.server", "str", "paths", "advanced",
+     "Name of the background service (launchd) that keeps this server running; used by Uninstall."),
+    ("uv_bin", None, "str", "paths", "advanced", "uv executable used for runtime updates (default: found on PATH / ~/.local/bin)."),
 ]
 
 BY_KEY = {s[0]: s for s in SETTINGS}
